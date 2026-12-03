@@ -6,11 +6,11 @@
     <title>Gestión Agro SAGRO SRL</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="apple-touch-icon" href="icons/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=20261203-filtros-cierre" />
+    <link rel="stylesheet" href="styles.css?v=20261203-menu-plegable" />
   </head>
   <body>
     <div class="app-shell">
-      <aside class="sidebar">
+      <aside class="sidebar" id="appSidebar">
         <div class="brand">
           <div class="brand-mark">GA</div>
           <div>
@@ -48,7 +48,8 @@
 
       <main class="main">
         <header class="topbar">
-          <div>
+          <button class="sidebar-toggle" id="sidebarToggle" type="button" title="Mostrar u ocultar el menú" aria-label="Mostrar u ocultar el menú" aria-controls="appSidebar">☰</button>
+          <div class="topbar-title">
             <p class="eyebrow">Campaña activa</p>
             <h1 id="viewTitle">Panel general</h1>
           </div>
@@ -746,6 +747,6 @@
       </form>
     </dialog>
 
-    <script src="app.js?v=20261203-filtros-cierre"></script>
+    <script src="app.js?v=20261203-menu-plegable"></script>
   </body>
 </html>

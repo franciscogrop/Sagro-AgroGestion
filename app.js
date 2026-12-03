@@ -7240,6 +7240,25 @@ function openClosureFilterPopover(button) {
   popover.querySelector('input[type="search"]').focus();
 }
 
+// ===== Menú lateral plegable (pantalla ancha) =====
+// Por defecto queda oculto para dejar más lugar a las tablas; el botón ☰ lo muestra. Se recuerda en este dispositivo.
+const sidebarStateKey = "gestion-agro-sidebar-v1";
+
+function applySidebarState() {
+  const visible = safeStorageGet(sidebarStateKey) === "visible";
+  document.body.classList.toggle("sidebar-collapsed", !visible);
+  document.querySelector("#sidebarToggle")?.setAttribute("aria-expanded", String(visible));
+}
+
+function bindSidebarToggle() {
+  applySidebarState();
+  document.querySelector("#sidebarToggle")?.addEventListener("click", () => {
+    const visible = !document.body.classList.contains("sidebar-collapsed");
+    safeStorageSet(sidebarStateKey, visible ? "hidden" : "visible");
+    applySidebarState();
+  });
+}
+
 function bindClosureColumnFilters() {
   document.querySelectorAll("[data-closure-filter]").forEach((button) => {
     button.addEventListener("click", (event) => {
@@ -8219,6 +8238,7 @@ function bindRotationTools() {
 
 function bindClosureTools() {
   bindClosureColumnFilters();
+  bindSidebarToggle();
   document.querySelector("#historyLotCropFilter")?.addEventListener("change", (event) => {
     historyLotCropFilter = event.target.value;
     renderHistoryLotDetail();
