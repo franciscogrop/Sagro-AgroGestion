@@ -3301,7 +3301,15 @@ function lotCropBreakdown(lot, campaign, lotCost) {
       otherCosts: margin?.otherCosts || 0,
       margin: margin && margin.income > 0 ? margin.margin : "",
       marginHa: margin && margin.income > 0 ? margin.marginHa : "",
-      hectares: margin?.hectares || parseDecimal(lot.hectares)
+      hectares: margin?.hectares || parseDecimal(lot.hectares),
+      yieldKgHa: closureHarvested(closure) ? closureYield(closure) : 0,
+      // Kg/ha que hacen falta para cubrir todos los costos del cultivo (con arrendamiento) al precio del cierre.
+      breakEvenKgHa: (() => {
+        const price = parseDecimal(closure?.priceTon);
+        const hectares = margin?.hectares || parseDecimal(lot.hectares);
+        const costs = row.total + (margin?.otherCosts || 0);
+        return price > 0 && hectares ? costs / (price / 1000) / hectares : 0;
+      })()
     };
   });
 }
@@ -3324,6 +3332,8 @@ function renderLotCropCosts(lot, campaign, lotCost) {
               <div><dt>Costo total</dt><dd>${money(row.total + row.otherCosts)}</dd></div>
               <div><dt>Costo/ha</dt><dd>${money(lotHa ? (row.total + row.otherCosts) / lotHa : 0)}</dd></div>
               <div><dt>Arrendamiento</dt><dd>${row.lease ? money(row.lease) : "-"}</dd></div>
+              <div><dt>Rinde</dt><dd>${row.yieldKgHa ? `${number(row.yieldKgHa)} kg/ha` : "-"}</dd></div>
+              <div><dt>Rinde de indiferencia</dt><dd>${row.breakEvenKgHa ? `${number(row.breakEvenKgHa)} kg/ha` : "-"}</dd></div>
               <div><dt>Ingreso</dt><dd>${row.income ? money(row.income) : "-"}</dd></div>
               <div><dt>Margen</dt><dd class="${row.margin === "" ? "" : (row.margin >= 0 ? "value-good" : "value-bad")}">${moneyOptional(row.margin)}</dd></div>
               <div><dt>Margen/ha</dt><dd class="${row.marginHa === "" ? "" : (row.marginHa >= 0 ? "value-good" : "value-bad")}">${row.marginHa === "" ? "-" : `${money(row.marginHa)}/ha`}</dd></div>
