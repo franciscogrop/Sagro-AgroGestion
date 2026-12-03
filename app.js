@@ -3265,6 +3265,7 @@ function renderLotCropCosts(lot, campaign, lotCost) {
               <div><dt>Margen</dt><dd class="${row.margin === "" ? "" : (row.margin >= 0 ? "value-good" : "value-bad")}">${moneyOptional(row.margin)}</dd></div>
               <div><dt>Margen/ha</dt><dd class="${row.marginHa === "" ? "" : (row.marginHa >= 0 ? "value-good" : "value-bad")}">${row.marginHa === "" ? "-" : `${money(row.marginHa)}/ha`}</dd></div>
             </dl>
+            ${parts.length ? `<div class="lot-cost-bar">${parts.map((part) => `<span title="${part.label} ${money(part.amount)}" style="width:${((part.amount / row.total) * 100).toFixed(2)}%; background:${part.color}"></span>`).join("")}</div>` : ""}
             ${parts.length ? `<p class="lot-crop-parts">${parts.map((part) => `<span><i style="background:${part.color}"></i>${part.label} ${money(part.amount)}</span>`).join("")}</p>` : ""}
           </article>`;
         }).join("")}
