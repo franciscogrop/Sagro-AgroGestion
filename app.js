@@ -3131,16 +3131,7 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
       ${renderNextCropForm(lot, cropInfo)}
       <div class="map-subsection">
         <h3>ordenes del lote</h3>
-        ${orders.length ? orders.map((order) => `
-          <div class="map-row clickable-card" data-open-order-detail="${order.id}">
-            <div>
-              <b>${order.task}</b>
-              <span>${dateShort(order.date)} - ${number(order.plannedHectares || 0, 2)} ha - ${order.owner || "-"}</span>
-              <em>${formatOrderCost(order, orderCosts.get(order.id))}</em>
-            </div>
-            ${statusBadge(order.status)}
-          </div>
-        `).join("") : `<p class="map-empty">Sin ordenes cargadas.</p>`}
+        ${orders.length ? renderLotOrderGroups(lot, orders, orderCosts) : `<p class="map-empty">Sin ordenes cargadas.</p>`}
       </div>
       ${renderLotCropCosts(lot, costCampaign, lotCost)}
       ${renderLeaseForm(lot, costCampaign)}
@@ -3205,6 +3196,78 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
   });
   bindNextCropForm(target);
   bindLeaseForms(target, () => renderLotDetail(lotId, targetSelector, polygon));
+  bindLotOrderGroups(target);
+}
+
+// ===== Órdenes del lote agrupadas por cultivo =====
+// Las órdenes de un cultivo ya cosechado quedan plegadas (con doble cultivo la lista se hacía muy larga). Se
+// despliegan tocando el grupo o la tarjeta del cultivo en "Costos y margen por cultivo".
+const openCropOrderGroups = new Set();
+
+function cropOrdersKey(crop, campaign) {
+  return `${canonicalCropName(crop)}|${normalizeCampaignValue(campaign)}`;
+}
+
+function orderCropInfo(order, lot) {
+  const campaign = normalizeCampaignValue(order.campaign || lot.campaign);
+  const crop = orderCostCrop(order, lot, campaign);
+  const closure = lotRotationSequence(lot, campaign).find((item) => canonicalCropName(item.crop) === crop);
+  return { campaign, crop, harvested: closureHarvested(closure) };
+}
+
+function renderLotOrderRow(order, orderCosts) {
+  return `
+          <div class="map-row clickable-card" data-open-order-detail="${order.id}">
+            <div>
+              <b>${order.task}</b>
+              <span>${dateShort(order.date)} - ${number(order.plannedHectares || 0, 2)} ha - ${order.owner || "-"}</span>
+              <em>${formatOrderCost(order, orderCosts.get(order.id))}</em>
+            </div>
+            ${statusBadge(order.status)}
+          </div>`;
+}
+
+function renderLotOrderGroups(lot, orders, orderCosts) {
+  const open = [];
+  const closed = new Map();
+  orders.forEach((order) => {
+    const info = orderCropInfo(order, lot);
+    if (!info.harvested || !info.crop) {
+      open.push(order);
+      return;
+    }
+    const key = cropOrdersKey(info.crop, info.campaign);
+    if (!closed.has(key)) closed.set(key, { ...info, key, orders: [] });
+    closed.get(key).orders.push(order);
+  });
+  const groups = [...closed.values()].sort((a, b) => b.campaign.localeCompare(a.campaign));
+  return `
+        ${open.map((order) => renderLotOrderRow(order, orderCosts)).join("")}
+        ${groups.map((group) => `
+          <details class="lot-order-group" data-crop-orders="${escapeHtml(group.key)}"${openCropOrderGroups.has(group.key) ? " open" : ""}>
+            <summary><b>${escapeHtml(group.crop)} ${escapeHtml(group.campaign)}</b> · cosechado · ${group.orders.length} ${group.orders.length === 1 ? "orden" : "órdenes"}</summary>
+            ${group.orders.map((order) => renderLotOrderRow(order, orderCosts)).join("")}
+          </details>`).join("")}`;
+}
+
+function bindLotOrderGroups(container) {
+  container?.querySelectorAll("details[data-crop-orders]").forEach((details) => {
+    details.addEventListener("toggle", () => {
+      if (details.open) openCropOrderGroups.add(details.dataset.cropOrders);
+      else openCropOrderGroups.delete(details.dataset.cropOrders);
+    });
+  });
+  container?.querySelectorAll("[data-toggle-crop-orders]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const details = [...container.querySelectorAll("details[data-crop-orders]")].find((item) => item.dataset.cropOrders === card.dataset.toggleCropOrders);
+      if (!details) {
+        showToast("Ese cultivo no tiene órdenes cargadas");
+        return;
+      }
+      details.open = !details.open;
+      if (details.open) details.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
 }
 
 // ===== Costos y margen por cultivo dentro del lote =====
@@ -3255,7 +3318,7 @@ function renderLotCropCosts(lot, campaign, lotCost) {
           const parts = lotCostParts(row);
           const status = row.harvested ? (row.income > 0 ? "Cosechado" : "Cosechado, falta precio") : "En curso";
           return `
-          <article class="lot-crop-card">
+          <article class="lot-crop-card${row.harvested ? " clickable-card" : ""}"${row.harvested ? ` data-toggle-crop-orders="${escapeHtml(cropOrdersKey(row.crop, campaign))}" title="Ver las órdenes de ${escapeHtml(row.crop)}"` : ""}>
             <header><b>${escapeHtml(row.crop)}</b><span class="badge ${row.harvested ? "done" : "warn"}">${status}</span></header>
             <dl>
               <div><dt>Costo total</dt><dd>${money(row.total + row.otherCosts)}</dd></div>

@@ -3199,3 +3199,20 @@ td.nowrap { white-space: nowrap; }
 
 .lease-fields label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
 .lease-box .panel-note { margin: 0; }
+
+/* Órdenes del lote de cultivos cosechados, plegadas */
+.lot-order-group {
+  display: grid;
+  gap: 8px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #f8fbf7;
+}
+
+.lot-order-group[open] { gap: 8px; }
+.lot-order-group > summary { cursor: pointer; color: var(--muted); font-size: 14px; }
+.lot-order-group > summary b { color: var(--ink); }
+.lot-order-group[open] > summary { margin-bottom: 8px; }
+.lot-order-group .map-row + .map-row { margin-top: 8px; }
+.lot-crop-card.clickable-card { cursor: pointer; }
