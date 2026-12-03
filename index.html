@@ -6,7 +6,7 @@
     <title>Gestión Agro SAGRO SRL</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="apple-touch-icon" href="icons/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=20261125-historico" />
+    <link rel="stylesheet" href="styles.css?v=20261203-arrendamiento" />
   </head>
   <body>
     <div class="app-shell">
@@ -514,6 +514,7 @@
                     <th>Semillas</th>
                     <th>Coadyuvantes</th>
                     <th>Otros</th>
+                    <th>Arrend.</th>
                     <th>Total</th>
                     <th>u$s/ha</th>
                   </tr>
@@ -525,7 +526,7 @@
           <section class="panel">
             <div class="panel-header">
               <h2>Margen bruto por lote</h2>
-              <span class="panel-note">Ingreso = kg cosechados × precio por tn del cierre de campaña. Costos = insumos y labores de la app + otros costos del cierre. Todo en u$s.</span>
+              <span class="panel-note">Ingreso = kg cosechados × precio por tn del cierre de campaña. Costos = insumos y labores de la app + otros costos del cierre + arrendamiento (40% invierno / 60% verano con doble cultivo). Todo en u$s.</span>
             </div>
             <div class="cost-summary margin-summary" id="marginSummary"></div>
             <div class="table-wrap">
@@ -540,6 +541,7 @@
                     <th>Ingreso</th>
                     <th>Costos app</th>
                     <th>Otros costos</th>
+                    <th>Arrend.</th>
                     <th>Margen</th>
                     <th>Margen u$s/ha</th>
                     <th>Rinde de indiferencia kg/ha</th>
@@ -717,6 +719,7 @@
                     <th>Rinde kg/ha</th>
                     <th>Ingreso bruto</th>
                     <th>Margen bruto</th>
+                    <th>Margen u$s/ha</th>
                   </tr>
                 </thead>
                 <tbody id="closuresTable"></tbody>
@@ -744,6 +747,6 @@
       </form>
     </dialog>
 
-    <script src="app.js?v=20261125-historico"></script>
+    <script src="app.js?v=20261203-arrendamiento"></script>
   </body>
 </html>

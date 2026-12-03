@@ -1,4 +1,4 @@
-const CACHE_NAME = "gestion-agro-cache-v128-historico";
+const CACHE_NAME = "gestion-agro-cache-v129-arrendamiento";
 const ASSETS = [
   "./",
   "./index.html",

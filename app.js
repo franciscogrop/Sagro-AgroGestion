@@ -3057,6 +3057,8 @@ function bindNextCropForm(container) {
         closure = { id: uid("clo"), campaignGroupId: groupId, lotId: lot.id, lotName: displayLotName(lot), campaign, crop, variety: values.variety || "", hectares: parseDecimal(lot.hectares), kgHarvested: "", priceTon: "", otherCosts: 0, applicationCosts: "", applicationCostsManual: false, income: "", grossMargin: "" };
         data.closures.push(closure);
         queueSync("closures", closure);
+        // Nuevo cultivo en la campaña: cambia el reparto del arrendamiento (40/60).
+        refreshLeaseForLotCampaign(lot, campaign);
       } else if (values.variety && closure.variety !== values.variety) {
         closure.variety = values.variety;
         queueSync("closures", closure, "update");
@@ -3096,6 +3098,7 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
   const orders = lot ? data.orders.filter((order) => sameLot(order, lot)).sort((a, b) => String(b.date).localeCompare(String(a.date))) : [];
   const pendingOrders = orders.filter((order) => order.status !== "Finalizada" && order.status !== "Cancelada").length;
   const orderCosts = buildOrderCosts(lot.id);
+  const costCampaign = currentCostCampaign();
   const lotCost = costForLot(lot);
   const totalSpent = lotCost.total;
   const totalSpentHa = lot.hectares ? totalSpent / lot.hectares : 0;
@@ -3121,7 +3124,7 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
           <span>Campaña ${cropInfo.campaign || lot.campaign || "-"}</span>
           <span>Antecesor: ${escapeHtml(cropInfo.moved ? cropInfo.previousCrop : (lot.previousCrop || "-"))}</span>
           <span>Ambiente: ${lot.environment || "-"}</span>
-          <span>${lastClosure ? `Último cierre: ${lastClosure.campaign} ${escapeHtml(canonicalCropName(lastClosure.crop))}, ${numberOptional(closureYield(lastClosure))} kg/ha, ${escapeHtml(lastClosure.variety || "sin variedad")}, ${escapeHtml(lastClosure.enso || "sin ENSO")}, margen ${moneyOptional(lastClosure.grossMargin)}` : "Sin cierre histórico cargado"}</span>
+          <span>${lastClosure ? `Último cierre: ${lastClosure.campaign} ${escapeHtml(canonicalCropName(lastClosure.crop))}, ${numberOptional(closureYield(lastClosure))} kg/ha, ${escapeHtml(lastClosure.variety || "sin variedad")}, ${escapeHtml(lastClosure.enso || "sin ENSO")}, margen ${moneyOptional(closureGrossMargin(lastClosure))}` : "Sin cierre histórico cargado"}</span>
         </div>
         ${lotOutline}
       </div>
@@ -3139,7 +3142,10 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
           </div>
         `).join("") : `<p class="map-empty">Sin ordenes cargadas.</p>`}
       </div>
+      ${renderLotCropCosts(lot, costCampaign, lotCost)}
+      ${renderLeaseForm(lot, costCampaign)}
       <div class="lot-total-box lot-cost-breakdown-box">
+        <h3>Total campaña ${escapeHtml(costCampaign || "")}</h3>
         <div class="lot-cost-totals">
           <article>
             <span>Costo total del lote</span>
@@ -3149,6 +3155,7 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
             <span>Costo por hectárea</span>
             <strong>${money(totalSpentHa)}/ha</strong>
           </article>
+          ${renderLotTotalMargin(lot, costCampaign, totalSpent)}
         </div>
         ${costParts.length ? `
           <div class="lot-cost-bar">
@@ -3197,6 +3204,92 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
     row.addEventListener("click", () => openOrderDetail(row.dataset.openOrderDetail, targetSelector === "#fullLotDetail" ? "ficha-lote" : "mapa"));
   });
   bindNextCropForm(target);
+  bindLeaseForms(target, () => renderLotDetail(lotId, targetSelector, polygon));
+}
+
+// ===== Costos y margen por cultivo dentro del lote =====
+// Con doble cultivo (Trigo / Soja 2da) cada costo va al cultivo de su orden, igual que en Margen bruto de Costos.
+function lotCropBreakdown(lot, campaign, lotCost) {
+  const closures = lotRotationSequence(lot, campaign);
+  const crops = [...new Set(closures.map((closure) => canonicalCropName(closure.crop)).filter(Boolean))];
+  const byCrop = new Map();
+  const ensure = (crop) => {
+    if (!byCrop.has(crop)) byCrop.set(crop, { crop, ...emptyCategoryTotals() });
+    return byCrop.get(crop);
+  };
+  crops.forEach(ensure);
+  (lotCost?.entries || []).forEach((entry) => {
+    const crop = crops.length ? (crops.includes(entry.crop) ? entry.crop : crops[0]) : (entry.crop || "Sin cultivo");
+    const row = ensure(crop);
+    row[entry.category] = parseDecimal(row[entry.category]) + parseDecimal(entry.total);
+    row.total += parseDecimal(entry.total);
+  });
+  const margins = new Map(buildLotMargins(campaign)
+    .filter((row) => row.lot.id === lot.id && row.closures.length === 1)
+    .map((row) => [canonicalCropName(row.closures[0].crop), row]));
+  return [...byCrop.values()].map((row) => {
+    const margin = margins.get(row.crop);
+    const closure = margin?.closures[0] || closures.find((item) => canonicalCropName(item.crop) === row.crop);
+    return {
+      ...row,
+      closure,
+      harvested: closureHarvested(closure),
+      income: margin?.income || 0,
+      otherCosts: margin?.otherCosts || 0,
+      margin: margin && margin.income > 0 ? margin.margin : "",
+      marginHa: margin && margin.income > 0 ? margin.marginHa : "",
+      hectares: margin?.hectares || parseDecimal(lot.hectares)
+    };
+  });
+}
+
+function renderLotCropCosts(lot, campaign, lotCost) {
+  const rows = lotCropBreakdown(lot, campaign, lotCost);
+  if (rows.length < 2) return "";
+  const lotHa = parseDecimal(lot.hectares);
+  return `
+    <div class="map-subsection lot-crop-costs">
+      <h3>Costos y margen por cultivo · ${escapeHtml(campaign || "")}</h3>
+      <div class="lot-crop-grid">
+        ${rows.map((row) => {
+          const parts = lotCostParts(row);
+          const status = row.harvested ? (row.income > 0 ? "Cosechado" : "Cosechado, falta precio") : "En curso";
+          return `
+          <article class="lot-crop-card">
+            <header><b>${escapeHtml(row.crop)}</b><span class="badge ${row.harvested ? "done" : "warn"}">${status}</span></header>
+            <dl>
+              <div><dt>Costo total</dt><dd>${money(row.total + row.otherCosts)}</dd></div>
+              <div><dt>Costo/ha</dt><dd>${money(lotHa ? (row.total + row.otherCosts) / lotHa : 0)}</dd></div>
+              <div><dt>Arrendamiento</dt><dd>${row.lease ? money(row.lease) : "-"}</dd></div>
+              <div><dt>Ingreso</dt><dd>${row.income ? money(row.income) : "-"}</dd></div>
+              <div><dt>Margen</dt><dd class="${row.margin === "" ? "" : (row.margin >= 0 ? "value-good" : "value-bad")}">${moneyOptional(row.margin)}</dd></div>
+              <div><dt>Margen/ha</dt><dd class="${row.marginHa === "" ? "" : (row.marginHa >= 0 ? "value-good" : "value-bad")}">${row.marginHa === "" ? "-" : `${money(row.marginHa)}/ha`}</dd></div>
+            </dl>
+            ${parts.length ? `<p class="lot-crop-parts">${parts.map((part) => `<span><i style="background:${part.color}"></i>${part.label} ${money(part.amount)}</span>`).join("")}</p>` : ""}
+          </article>`;
+        }).join("")}
+      </div>
+    </div>`;
+}
+
+// Margen total de la campaña: ingresos de lo cosechado menos todos los costos (incluido el cultivo en curso).
+function renderLotTotalMargin(lot, campaign, totalSpent) {
+  const rows = lotCropBreakdown(lot, campaign, costForLot(lot));
+  const income = rows.reduce((sum, row) => sum + row.income, 0);
+  if (!income) return "";
+  const otherCosts = rows.reduce((sum, row) => sum + row.otherCosts, 0);
+  const margin = income - totalSpent - otherCosts;
+  const hectares = parseDecimal(lot.hectares);
+  const pending = rows.some((row) => !row.harvested);
+  return `
+          <article>
+            <span>Ingreso</span>
+            <strong>${money(income)}</strong>
+          </article>
+          <article>
+            <span>Margen total${pending ? " (con el cultivo en curso)" : ""}</span>
+            <strong class="${margin >= 0 ? "value-good" : "value-bad"}">${money(margin)} · ${money(hectares ? margin / hectares : 0)}/ha</strong>
+          </article>`;
 }
 
 function buildOrderCosts(lotId) {
@@ -5261,7 +5354,7 @@ function renderProducts() {
   else renderProductDetail();
 }
 
-const COST_CATEGORY_ORDER = ["labor", "herbicides", "insecticides", "fungicides", "fertilizers", "seeds", "adjuvants", "others"];
+const COST_CATEGORY_ORDER = ["labor", "herbicides", "insecticides", "fungicides", "fertilizers", "seeds", "adjuvants", "others", "lease"];
 const COST_CATEGORY_META = {
   labor: { label: "Labores", color: "#2f7d4a" },
   herbicides: { label: "Herbicidas", color: "#7aa35a" },
@@ -5270,8 +5363,149 @@ const COST_CATEGORY_META = {
   fertilizers: { label: "Fertilizantes", color: "#3478a6" },
   seeds: { label: "Semillas/Curasem.", color: "#b8791f" },
   adjuvants: { label: "Coadyuvantes", color: "#0f766e" },
-  others: { label: "Otros", color: "#86938e" }
+  others: { label: "Otros", color: "#86938e" },
+  lease: { label: "Arrendamiento", color: "#8b5e3c" }
 };
+
+// ===== Arrendamiento =====
+// Se carga por lote y campaña: quintales de soja por ha × precio de la soja (u$s/tn). Se guarda en los cierres de esa
+// campaña (planilla Campanas). Los campos tienen el mismo nombre que la columna de la planilla (arrendamiento_qq_ha,
+// arrendamiento_precio_soja_tn, arrendamiento_costo) para que el Apps Script los encuentre por el encabezado.
+// Reparto: con doble cultivo, 40% al cultivo de invierno y 60% al de verano; con un solo cultivo, 100%.
+const LEASE_WINTER_SHARE = 0.4;
+const LEASE_SUMMER_SHARE = 0.6;
+
+function cropSeason(crop) {
+  const normalized = normalizeName(crop);
+  if (!normalized) return "";
+  if (/2da|2do|segunda|soja|maiz|girasol|sorgo|poroto|algodon|mani/.test(normalized)) return "summer";
+  if (/trigo|cebad|avena|centeno|colza|carinata|verdeo|arveja|garbanzo|lenteja|triticale/.test(normalized)) return "winter";
+  return "other";
+}
+
+function leaseSharesForCrops(crops) {
+  const unique = [...new Set(crops.filter(Boolean))];
+  const shares = new Map();
+  const winter = unique.filter((crop) => cropSeason(crop) === "winter");
+  const summer = unique.filter((crop) => cropSeason(crop) === "summer");
+  if (winter.length && summer.length) {
+    winter.forEach((crop) => shares.set(crop, LEASE_WINTER_SHARE / winter.length));
+    summer.forEach((crop) => shares.set(crop, LEASE_SUMMER_SHARE / summer.length));
+    unique.filter((crop) => !shares.has(crop)).forEach((crop) => shares.set(crop, 0));
+    return shares;
+  }
+  unique.forEach((crop) => shares.set(crop, 1 / unique.length));
+  return shares;
+}
+
+function lotLease(lot, campaign) {
+  const closures = lotRotationSequence(lot, campaign);
+  const source = closures.find((closure) => parseDecimal(closure.arrendamiento_qq_ha) > 0 && parseDecimal(closure.arrendamiento_precio_soja_tn) > 0);
+  const qqHa = parseDecimal(source?.arrendamiento_qq_ha);
+  const priceTon = parseDecimal(source?.arrendamiento_precio_soja_tn);
+  const hectares = parseDecimal(lot?.hectares);
+  // 1 quintal = 100 kg: u$s/ha = qq × precio por tn / 10.
+  const perHa = qqHa * priceTon / 10;
+  const total = perHa * hectares;
+  const shares = leaseSharesForCrops(closures.map((closure) => canonicalCropName(closure.crop)));
+  const byCrop = new Map([...shares].map(([crop, share]) => [crop, { share, amount: total * share }]));
+  return { qqHa, priceTon, perHa, total, hectares, closures, byCrop };
+}
+
+function closureLeaseCost(closure) {
+  const lot = findLot(closure);
+  if (!lot) return 0;
+  return lotLease(lot, closure.campaign).byCrop.get(canonicalCropName(closure.crop))?.amount || 0;
+}
+
+// Margen bruto del cierre: ingreso - costos de la app (insumos + labores) - otros costos - arrendamiento.
+function closureGrossMargin(closure) {
+  if (closure?.income === "" || closure?.income === null || closure?.income === undefined) return "";
+  return parseDecimal(closure.income) - parseDecimal(closure.otherCosts) - parseDecimal(closure.applicationCosts) - closureLeaseCost(closure);
+}
+
+function closureMarginHa(closure) {
+  const margin = closureGrossMargin(closure);
+  if (margin === "") return "";
+  const hectares = parseDecimal(closure.hectares) || parseDecimal(findLot(closure)?.hectares);
+  return hectares ? margin / hectares : "";
+}
+
+// Recalcula arrendamiento y margen de todos los cierres del lote en la campaña: el reparto cambia al agregar o
+// borrar un cultivo. Solo encola en la planilla los que cambiaron (o todos, con force).
+function refreshLeaseForLotCampaign(lot, campaign, force = false) {
+  if (!lot || !campaign) return 0;
+  const lease = lotLease(lot, campaign);
+  const round = (value) => (value === "" ? "" : Math.round(parseDecimal(value) * 100) / 100);
+  let changed = 0;
+  lease.closures.forEach((closure) => {
+    const before = [closure.arrendamiento_qq_ha, closure.arrendamiento_precio_soja_tn, closure.arrendamiento_costo, closure.grossMargin].map((value) => String(round(value ?? "")));
+    if (lease.qqHa) {
+      closure.arrendamiento_qq_ha = lease.qqHa;
+      closure.arrendamiento_precio_soja_tn = lease.priceTon;
+    } else {
+      closure.arrendamiento_qq_ha = "";
+      closure.arrendamiento_precio_soja_tn = "";
+    }
+    closure.arrendamiento_costo = lease.total ? round(lease.byCrop.get(canonicalCropName(closure.crop))?.amount || 0) : "";
+    closure.grossMargin = closureGrossMargin(closure);
+    const after = [closure.arrendamiento_qq_ha, closure.arrendamiento_precio_soja_tn, closure.arrendamiento_costo, closure.grossMargin].map((value) => String(round(value ?? "")));
+    if (force || before.join("|") !== after.join("|")) {
+      queueSync("closures", closure, "update");
+      changed += 1;
+    }
+  });
+  return changed;
+}
+
+function renderLeaseForm(lot, campaign) {
+  if (!lot || !campaign) return "";
+  const lease = lotLease(lot, campaign);
+  if (!lease.closures.length) {
+    return `<div class="lease-box"><h3>Arrendamiento ${escapeHtml(campaign)}</h3><p class="map-empty">Cargá primero el cultivo de la campaña (Cierre) para poder repartir el arrendamiento.</p></div>`;
+  }
+  const split = [...lease.byCrop].map(([crop, part]) => `${escapeHtml(crop)} ${number(part.share * 100, 0)}%${lease.total ? ` (${money(part.amount)})` : ""}`).join(" · ");
+  return `
+    <form class="lease-box lease-form" data-lease-lot="${escapeHtml(lot.id)}" data-lease-campaign="${escapeHtml(campaign)}">
+      <h3>Arrendamiento ${escapeHtml(campaign)}</h3>
+      <div class="lease-fields">
+        <label>Quintales de soja/ha <input name="qqHa" type="text" inputmode="decimal" value="${lease.qqHa || ""}" placeholder="Ej. 12" /></label>
+        <label>Precio soja u$s/tn <input name="priceTon" type="text" inputmode="decimal" value="${lease.priceTon || ""}" placeholder="Ej. 300" /></label>
+        <button type="submit">Guardar</button>
+      </div>
+      <p class="panel-note">${lease.total ? `${money(lease.perHa)}/ha · ${money(lease.total)} en ${number(lease.hectares, 2)} ha. ` : ""}Reparto: ${split}</p>
+    </form>`;
+}
+
+function bindLeaseForms(container, rerender) {
+  container?.querySelectorAll("form[data-lease-lot]").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const lot = data.lots.find((item) => item.id === form.dataset.leaseLot);
+      const campaign = form.dataset.leaseCampaign;
+      const closures = lotRotationSequence(lot, campaign);
+      if (!lot || !closures.length) {
+        showToast("Cargá primero el cultivo de la campaña");
+        return;
+      }
+      const qqHa = parseDecimal(form.elements.qqHa.value);
+      const priceTon = parseDecimal(form.elements.priceTon.value);
+      if ((qqHa > 0) !== (priceTon > 0)) {
+        showToast("Completá los quintales y el precio de la soja (o dejá los dos vacíos)");
+        return;
+      }
+      closures.forEach((closure) => {
+        closure.arrendamiento_qq_ha = qqHa || "";
+        closure.arrendamiento_precio_soja_tn = priceTon || "";
+      });
+      refreshLeaseForLotCampaign(lot, campaign, true);
+      saveData();
+      renderAll();
+      if (rerender) rerender();
+      showToast(qqHa ? `Arrendamiento guardado: ${money(qqHa * priceTon / 10)}/ha` : "Arrendamiento borrado");
+    });
+  });
+}
 
 function emptyLotCostRecord(lot) {
   const record = { lot, total: 0, entries: [] };
@@ -5405,6 +5639,30 @@ function computeLotCosts(campaign) {
     }
   });
 
+  // Arrendamiento: la parte de cada cultivo según el reparto 40/60 (doble cultivo) o 100% (un cultivo).
+  data.lots.forEach((lot) => {
+    const item = byLot.get(lot.id);
+    if (!item || !campaign) return;
+    const lease = lotLease(lot, campaign);
+    if (!lease.total) return;
+    lease.byCrop.forEach((part, crop) => {
+      if (!part.amount) return;
+      item.lease += part.amount;
+      item.entries.push({
+        crop,
+        date: "",
+        orderId: "-",
+        task: "Arrendamiento",
+        description: `${number(lease.qqHa, 1)} qq soja/ha × u$s ${number(lease.priceTon, 0)}/tn · ${number(part.share * 100, 0)}% a ${crop}`,
+        category: "lease",
+        quantity: lease.hectares,
+        unit: "ha",
+        unitCost: lease.perHa * part.share,
+        total: part.amount
+      });
+    });
+  });
+
   byLot.forEach((item) => {
     item.total = COST_CATEGORY_ORDER.reduce((sum, category) => sum + parseDecimal(item[category]), 0);
   });
@@ -5484,10 +5742,11 @@ function renderCosts() {
       <td>${money(row.seeds)}</td>
       <td>${money(row.adjuvants)}</td>
       <td>${money(row.others)}</td>
+      <td>${money(row.lease)}</td>
       <td>${money(row.total)}</td>
       <td>${money(row.total / row.lot.hectares)}</td>
     </tr>
-  `).join("") || `<tr><td colspan="13">Todavía no hay costos cargados.</td></tr>`;
+  `).join("") || `<tr><td colspan="14">Todavía no hay costos cargados.</td></tr>`;
 
   document.querySelectorAll("[data-open-cost-lot]").forEach((element) => {
     element.addEventListener("click", () => openLotCostDetail(element.dataset.openCostLot));
@@ -5512,22 +5771,28 @@ function buildLotMargins(campaign = currentCostCampaign()) {
     const costRow = costsByLot.get(lot.id);
     if (!closures.length && !costRow) return;
     if (closures.length <= 1) {
-      rows.push(buildMarginRow(lot, closures, costRow?.total || 0));
+      const lease = parseDecimal(costRow?.lease);
+      rows.push(buildMarginRow(lot, closures, (costRow?.total || 0) - lease, false, lease));
       return;
     }
     // Doble cultivo: cada costo va al cultivo de su orden; lo que no tiene cultivo, al primero de la campaña.
     const crops = closures.map((closure) => canonicalCropName(closure.crop));
     const costByCrop = new Map();
+    const leaseByCrop = new Map();
     (costRow?.entries || []).forEach((entry) => {
       const crop = crops.includes(entry.crop) ? entry.crop : crops[0];
-      costByCrop.set(crop, (costByCrop.get(crop) || 0) + parseDecimal(entry.total));
+      const target = entry.category === "lease" ? leaseByCrop : costByCrop;
+      target.set(crop, (target.get(crop) || 0) + parseDecimal(entry.total));
     });
-    closures.forEach((closure) => rows.push(buildMarginRow(lot, [closure], costByCrop.get(canonicalCropName(closure.crop)) || 0, true)));
+    closures.forEach((closure) => {
+      const crop = canonicalCropName(closure.crop);
+      rows.push(buildMarginRow(lot, [closure], costByCrop.get(crop) || 0, true, leaseByCrop.get(crop) || 0));
+    });
   });
   return rows.sort((a, b) => (b.complete - a.complete) || (b.marginHa - a.marginHa) || (b.appCosts - a.appCosts));
 }
 
-function buildMarginRow(lot, closures, appCosts, partOfRotation = false) {
+function buildMarginRow(lot, closures, appCosts, partOfRotation = false, leaseCosts = 0) {
   {
     // Campañas anteriores a la app: si el cierre tiene costos de aplicación cargados a mano, se usan esos.
     if (!(appCosts > 0)) {
@@ -5539,7 +5804,7 @@ function buildMarginRow(lot, closures, appCosts, partOfRotation = false) {
     const kg = closures.reduce((sum, closure) => sum + parseDecimal(closure.kgHarvested), 0);
     const income = closures.reduce((sum, closure) => sum + parseDecimal(closure.kgHarvested) / 1000 * parseDecimal(closure.priceTon), 0);
     const otherCosts = closures.reduce((sum, closure) => sum + parseDecimal(closure.otherCosts), 0);
-    const totalCosts = appCosts + otherCosts;
+    const totalCosts = appCosts + otherCosts + leaseCosts;
     const priced = closures.filter((closure) => parseDecimal(closure.kgHarvested) > 0 && parseDecimal(closure.priceTon) > 0);
     const avgPrice = priced.length
       ? priced.reduce((sum, closure) => sum + parseDecimal(closure.kgHarvested) * parseDecimal(closure.priceTon), 0) / priced.reduce((sum, closure) => sum + parseDecimal(closure.kgHarvested), 0)
@@ -5572,6 +5837,7 @@ function buildMarginRow(lot, closures, appCosts, partOfRotation = false) {
       income,
       appCosts,
       otherCosts,
+      leaseCosts,
       margin: income - totalCosts,
       marginHa: hectares ? (income - totalCosts) / hectares : 0,
       // Rinde de indiferencia: solo con un cultivo (con doble cultivo no hay un único rinde que cubra los costos).
@@ -5592,7 +5858,7 @@ function renderMargins(campaign = currentCostCampaign()) {
   const completeHa = sum(complete, "hectares");
   summary.innerHTML = `
     <article><span>Ingreso (lotes completos)</span><strong>${money(sum(complete, "income"))}</strong></article>
-    <article><span>Costos (lotes completos)</span><strong>${money(sum(complete, "appCosts") + sum(complete, "otherCosts"))}</strong></article>
+    <article><span>Costos (lotes completos)</span><strong>${money(sum(complete, "appCosts") + sum(complete, "otherCosts") + sum(complete, "leaseCosts"))}</strong></article>
     <article><span>Margen bruto</span><strong>${money(sum(complete, "margin"))}</strong></article>
     <article><span>Margen promedio</span><strong>${completeHa ? `${money(sum(complete, "margin") / completeHa)}/ha` : "-"}</strong></article>
     <article><span>Lotes con margen completo</span><strong>${complete.length} de ${rows.length}</strong></article>`;
@@ -5610,11 +5876,12 @@ function renderMargins(campaign = currentCostCampaign()) {
       <td>${cell(row.income, money(row.income))}</td>
       <td>${money(row.appCosts)}</td>
       <td>${row.otherCosts ? money(row.otherCosts) : "-"}</td>
+      <td>${row.leaseCosts ? money(row.leaseCosts) : "-"}</td>
       <td class="${row.complete ? (row.margin >= 0 ? "value-good" : "value-bad") : ""}">${row.complete ? money(row.margin) : "-"}</td>
       <td class="${row.complete ? (row.marginHa >= 0 ? "value-good" : "value-bad") : ""}">${row.complete ? money(row.marginHa) : "-"}</td>
       <td>${cell(row.breakEvenKgHa, number(row.breakEvenKgHa, 0))}</td>
       <td>${row.complete ? `<span class="badge done">Completo</span>` : `<span class="badge warn">${escapeHtml(row.status)}</span>`}</td>
-    </tr>`).join("") || `<tr><td colspan="12">No hay cierres ni costos cargados para la campaña ${escapeHtml(campaign || "-")}.</td></tr>`;
+    </tr>`).join("") || `<tr><td colspan="13">No hay cierres ni costos cargados para la campaña ${escapeHtml(campaign || "-")}.</td></tr>`;
   table.querySelectorAll("[data-open-margin-lot]").forEach((row) => row.addEventListener("click", () => openLotCostDetail(row.dataset.openMarginLot)));
   renderReferencePrices(campaign);
 }
@@ -5655,7 +5922,7 @@ function renderReferencePrices(campaign, anchorSelector = "#marginSummary", form
       closure.priceTon = price;
       closure.income = parseDecimal(closure.kgHarvested) / 1000 * price;
       if (!closure.applicationCostsManual && lot) closure.applicationCosts = applicationCostForLot(lot.id, campaign, closure.crop);
-      closure.grossMargin = closure.income - parseDecimal(closure.otherCosts) - parseDecimal(closure.applicationCosts);
+      closure.grossMargin = closureGrossMargin(closure);
       queueSync("closures", closure, "update");
       updated += 1;
     });
@@ -5974,6 +6241,7 @@ function renderCampaignDetail() {
             <tbody>${rows}</tbody>
           </table>
         </div>
+        ${renderLeaseForm(lot, selectedCampaign)}
       </div>
 
       <form id="campaignDetailForm" class="form-grid campaign-detail-form">
@@ -6002,6 +6270,7 @@ function renderCampaignDetail() {
   `;
 
   bindCampaignDetailRenderedTools();
+  bindLeaseForms(container, renderCampaignDetail);
 }
 
 function saveCampaignDetailRecord(event) {
@@ -6059,6 +6328,8 @@ function saveCampaignDetailRecord(event) {
   }
 
   editingCampaignClosureId = "";
+  // El reparto del arrendamiento depende de los cultivos de la campaña: se recalcula para todos.
+  refreshLeaseForLotCampaign(lot, selectedCampaign);
   const moved = syncLotsWithRotation();
   saveData();
   renderAll();
@@ -6072,6 +6343,7 @@ function deleteCampaignDetailRecord(id) {
   if (!window.confirm(`¿Eliminar ${record.crop || "este registro"} de la campaña ${record.campaign || selectedCampaign}?`)) return;
   data.closures = data.closures.filter((closure) => closure.id !== id);
   queueSync("closures", record, "delete");
+  refreshLeaseForLotCampaign(findLot(record), record.campaign || selectedCampaign);
   if (editingCampaignClosureId === id) editingCampaignClosureId = "";
   saveData();
   renderAll();
@@ -6497,7 +6769,7 @@ function renderHistoryByCampaign(container) {
               <td>${kgHa ? number(kgHa, 0) : "-"}</td>
               <td>${price > 0 ? number(price, 0) : "-"}</td>
               <td class="nowrap">${row.income ? money(row.income) : "-"}</td>
-              <td class="nowrap">${row.appCosts + row.otherCosts ? money(row.appCosts + row.otherCosts) : "-"}</td>
+              <td class="nowrap">${row.appCosts + row.otherCosts + row.leaseCosts ? money(row.appCosts + row.otherCosts + row.leaseCosts) : "-"}</td>
               <td class="nowrap ${row.complete ? (row.margin >= 0 ? "value-good" : "value-bad") : ""}">${row.complete ? money(row.margin) : "-"}</td>
               <td class="nowrap ${row.complete ? (row.marginHa >= 0 ? "value-good" : "value-bad") : ""}">${row.complete ? money(row.marginHa) : "-"}</td>
               <td>${row.complete ? '<span class="badge done">Completo</span>' : `<span class="badge warn">${escapeHtml(row.status)}</span>`}</td>
@@ -6763,10 +7035,11 @@ function renderClosures() {
         <td>${numberOptional(closure.kgHarvested)}</td>
         <td>${numberOptional(closureYield(closure))}</td>
         <td>${moneyOptional(closure.income)}</td>
-        <td>${moneyOptional(closure.grossMargin)}</td>
+        <td>${moneyOptional(closureGrossMargin(closure))}</td>
+        <td>${moneyOptional(closureMarginHa(closure))}</td>
       </tr>
     `)
-    .join("") || `<tr><td colspan="9">No hay cierres cargados.</td></tr>`;
+    .join("") || `<tr><td colspan="10">No hay cierres cargados.</td></tr>`;
 }
 
 // ===== Fase 3: fotos completas a Drive =====
@@ -7541,6 +7814,7 @@ function bindForms() {
       data.closures.push(record);
       queueSync("closures", record);
     }
+    refreshLeaseForLotCampaign(data.lots.find((item) => item.id === values.lotId), values.campaign);
     // Si el cultivo cosechado era el actual del lote, pasa al siguiente de la rotación (si ya está cargado).
     syncLotsWithRotation();
     saveData();

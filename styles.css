@@ -3122,3 +3122,80 @@ td.nowrap { white-space: nowrap; }
 .hist-crop .yield-value { min-width: 0; }
 
 #historyByCampaign .compact-table th, #historyByCampaign .compact-table td { white-space: nowrap; }
+
+/* ===== Costos y margen por cultivo / arrendamiento ===== */
+.value-good { color: var(--green-dark); }
+.value-bad { color: var(--red); }
+.lot-cost-breakdown-box h3 { margin: 0; font-size: 15px; color: var(--ink); }
+.lot-cost-breakdown-box .lot-cost-totals strong.value-good { color: var(--green-dark); }
+.lot-cost-breakdown-box .lot-cost-totals strong.value-bad { color: var(--red); }
+
+.lot-crop-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.lot-crop-card {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fff;
+}
+
+.lot-crop-card header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.lot-crop-card dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+}
+
+.lot-crop-card dt { color: var(--muted); font-size: 12px; }
+.lot-crop-card dd { margin: 0; font-weight: 700; font-size: 15px; }
+
+.lot-crop-parts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.lot-crop-parts i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.lease-box {
+  display: grid;
+  gap: 8px;
+  border: 1px solid #e3d5c6;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fbf7f2;
+}
+
+.lease-box h3 { margin: 0; font-size: 15px; color: var(--ink); }
+
+.lease-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.lease-fields label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.lease-box .panel-note { margin: 0; }
