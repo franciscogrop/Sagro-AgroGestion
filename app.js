@@ -5421,7 +5421,7 @@ function closureLeaseCost(closure) {
 // Margen bruto del cierre: ingreso - costos de la app (insumos + labores) - otros costos - arrendamiento.
 function closureGrossMargin(closure) {
   if (closure?.income === "" || closure?.income === null || closure?.income === undefined) return "";
-  return parseDecimal(closure.income) - parseDecimal(closure.otherCosts) - parseDecimal(closure.applicationCosts) - closureLeaseCost(closure);
+  return parseDecimal(closure.income) - parseDecimal(closure.otherCosts) - closureApplicationCosts(closure) - closureLeaseCost(closure);
 }
 
 function closureMarginHa(closure) {
@@ -5439,7 +5439,12 @@ function refreshLeaseForLotCampaign(lot, campaign, force = false) {
   const round = (value) => (value === "" ? "" : Math.round(parseDecimal(value) * 100) / 100);
   let changed = 0;
   lease.closures.forEach((closure) => {
-    const before = [closure.arrendamiento_qq_ha, closure.arrendamiento_precio_soja_tn, closure.arrendamiento_costo, closure.grossMargin].map((value) => String(round(value ?? "")));
+    const before = [closure.arrendamiento_qq_ha, closure.arrendamiento_precio_soja_tn, closure.arrendamiento_costo, closure.applicationCosts, closure.grossMargin].map((value) => String(round(value ?? "")));
+    // Costos de la app iguales a los de la ficha del lote y Margen bruto (salvo los cargados a mano).
+    if (!(closure.applicationCostsManual === true || closure.applicationCostsManual === "TRUE")) {
+      const live = closureApplicationCosts(closure);
+      closure.applicationCosts = live ? round(live) : closure.applicationCosts;
+    }
     if (lease.qqHa) {
       closure.arrendamiento_qq_ha = lease.qqHa;
       closure.arrendamiento_precio_soja_tn = lease.priceTon;
@@ -5449,7 +5454,7 @@ function refreshLeaseForLotCampaign(lot, campaign, force = false) {
     }
     closure.arrendamiento_costo = lease.total ? round(lease.byCrop.get(canonicalCropName(closure.crop))?.amount || 0) : "";
     closure.grossMargin = closureGrossMargin(closure);
-    const after = [closure.arrendamiento_qq_ha, closure.arrendamiento_precio_soja_tn, closure.arrendamiento_costo, closure.grossMargin].map((value) => String(round(value ?? "")));
+    const after = [closure.arrendamiento_qq_ha, closure.arrendamiento_precio_soja_tn, closure.arrendamiento_costo, closure.applicationCosts, closure.grossMargin].map((value) => String(round(value ?? "")));
     if (force || before.join("|") !== after.join("|")) {
       queueSync("closures", closure, "update");
       changed += 1;
@@ -5763,30 +5768,52 @@ function renderCosts() {
 // Ingreso: kg cosechados / 1000 × precio por tn de cada cierre (un lote puede tener dos cultivos en la campaña).
 // Costos: insumos + labores cargados en la app para esa campaña + "otros costos" de los cierres.
 // Se calcula en vivo: si cambia un precio de insumo o una labor, el margen se actualiza solo.
+// Costos del lote en la campaña repartidos por cultivo. Con un solo cultivo, todo va a ese cultivo; con doble cultivo,
+// cada costo va al cultivo de su orden y lo que no tiene cultivo, al primero de la campaña.
+function lotCropCostMaps(lot, campaign) {
+  const costRow = lot ? buildLotCosts(campaign).find((row) => row.lot.id === lot.id) : null;
+  const closures = lotRotationSequence(lot, campaign);
+  const crops = [...new Set(closures.map((closure) => canonicalCropName(closure.crop)))];
+  const app = new Map();
+  const lease = new Map();
+  (costRow?.entries || []).forEach((entry) => {
+    const crop = crops.length <= 1 ? (crops[0] || entry.crop) : (crops.includes(entry.crop) ? entry.crop : crops[0]);
+    const target = entry.category === "lease" ? lease : app;
+    target.set(crop, (target.get(crop) || 0) + parseDecimal(entry.total));
+  });
+  return { app, lease, crops, closures, costRow };
+}
+
+// Costos de la app que se descuentan en el cierre: los cargados a mano en el cierre, si los hay; si no, los calculados
+// en vivo; y si la app no tiene costos de esa campaña (campañas anteriores a la app), los guardados en el cierre.
+function closureApplicationCosts(closure) {
+  const stored = parseDecimal(closure?.applicationCosts);
+  if (closure?.applicationCostsManual === true || closure?.applicationCostsManual === "TRUE") return stored;
+  const lot = findLot(closure);
+  if (!lot) return stored;
+  const maps = lotCropCostMaps(lot, normalizeCampaignValue(closure.campaign));
+  const live = maps.crops.length <= 1
+    ? [...maps.app.values()].reduce((sum, value) => sum + value, 0)
+    : (maps.app.get(canonicalCropName(closure.crop)) || 0);
+  return live > 0 ? live : stored;
+}
+
 function buildLotMargins(campaign = currentCostCampaign()) {
-  const costsByLot = new Map(buildLotCosts(campaign).map((row) => [row.lot.id, row]));
   const rows = [];
   data.lots.forEach((lot) => {
-    const closures = lotRotationSequence(lot, campaign);
-    const costRow = costsByLot.get(lot.id);
+    const maps = lotCropCostMaps(lot, campaign);
+    const { closures, costRow } = maps;
     if (!closures.length && !costRow) return;
-    if (closures.length <= 1) {
+    if (!closures.length) {
       const lease = parseDecimal(costRow?.lease);
       rows.push(buildMarginRow(lot, closures, (costRow?.total || 0) - lease, false, lease));
       return;
     }
-    // Doble cultivo: cada costo va al cultivo de su orden; lo que no tiene cultivo, al primero de la campaña.
-    const crops = closures.map((closure) => canonicalCropName(closure.crop));
-    const costByCrop = new Map();
-    const leaseByCrop = new Map();
-    (costRow?.entries || []).forEach((entry) => {
-      const crop = crops.includes(entry.crop) ? entry.crop : crops[0];
-      const target = entry.category === "lease" ? leaseByCrop : costByCrop;
-      target.set(crop, (target.get(crop) || 0) + parseDecimal(entry.total));
-    });
+    // Mismos costos que la tabla de Cierre (closureApplicationCosts) para que el margen dé igual.
     closures.forEach((closure) => {
       const crop = canonicalCropName(closure.crop);
-      rows.push(buildMarginRow(lot, [closure], costByCrop.get(crop) || 0, true, leaseByCrop.get(crop) || 0));
+      const lease = closures.length === 1 ? parseDecimal(costRow?.lease) : (maps.lease.get(crop) || 0);
+      rows.push(buildMarginRow(lot, [closure], closureApplicationCosts(closure), closures.length > 1, lease));
     });
   });
   return rows.sort((a, b) => (b.complete - a.complete) || (b.marginHa - a.marginHa) || (b.appCosts - a.appCosts));
@@ -5794,10 +5821,11 @@ function buildLotMargins(campaign = currentCostCampaign()) {
 
 function buildMarginRow(lot, closures, appCosts, partOfRotation = false, leaseCosts = 0) {
   {
-    // Campañas anteriores a la app: si el cierre tiene costos de aplicación cargados a mano, se usan esos.
+    // Campañas anteriores a la app: si la app no tiene costos, se usan los guardados en el cierre (igual que en la
+    // tabla de Cierre, closureApplicationCosts).
     if (!(appCosts > 0)) {
-      const manual = closures.reduce((sum, closure) => sum + (closure.applicationCostsManual === true || closure.applicationCostsManual === "TRUE" ? parseDecimal(closure.applicationCosts) : 0), 0);
-      if (manual > 0) appCosts = manual;
+      const stored = closures.reduce((sum, closure) => sum + parseDecimal(closure.applicationCosts), 0);
+      if (stored > 0) appCosts = stored;
     }
     const harvestedHectares = Math.max(...closures.map((closure) => parseDecimal(closure.hectares)), 0);
     const hectares = harvestedHectares || parseDecimal(lot.hectares);
@@ -6978,36 +7006,14 @@ function renderHistoryLotDetail(records = historicalYieldRecords()) {
 }
 
 // Con crop: solo los costos de ese cultivo (cuando la campaña del lote tiene más de un cultivo).
+// Costos de la app (insumos + labores, sin arrendamiento) de un cultivo del lote en la campaña. Sale de la misma
+// cuenta que Costos, Margen bruto y la ficha del lote, así el cierre da igual en todas las pantallas.
 function applicationCostForLot(lotId, campaign = "", crop = "") {
   const lot = data.lots.find((item) => item.id === lotId);
   if (!lot) return 0;
-  const targetCampaign = normalizeCampaignValue(campaign || lot.campaign);
-  const targetCrop = lotRotationSequence(lot, targetCampaign).length > 1 ? canonicalCropName(crop) : "";
-  const eligibleOrders = data.orders.filter((order) => (
-    sameLot(order, lot)
-    && order.status === "Finalizada"
-    && recordMatchesCampaign(order, lot, targetCampaign)
-    && (!targetCrop || orderCostCrop(order, lot, targetCampaign) === targetCrop)
-  ));
-  const eligibleOrderIds = new Set(eligibleOrders.map((order) => order.id));
-  const labor = eligibleOrders.reduce((sum, order) => sum + laborCostForOrder(order), 0);
-  const seenStandaloneLabor = new Set();
-  let standaloneLabor = 0;
-  const products = uniqueApplicationRows(data.applications)
-    .filter((application) => {
-      if (!sameLot(application, lot) || !recordMatchesCampaign(application, lot, targetCampaign)) return false;
-      const order = orderById(application.orderId);
-      if (!order && targetCrop && applicationCostCrop(application, lot, targetCampaign) !== targetCrop) return false;
-      return !order || eligibleOrderIds.has(order.id);
-    })
-    .reduce((sum, application) => {
-      if (!orderById(application.orderId) && !seenStandaloneLabor.has(application.id)) {
-        standaloneLabor += parseDecimal(application.laborCostTotal);
-        seenStandaloneLabor.add(application.id);
-      }
-      return sum + applicationProductCost(application);
-    }, 0);
-  return products + labor + standaloneLabor;
+  const maps = lotCropCostMaps(lot, normalizeCampaignValue(campaign || lot.campaign));
+  if (maps.crops.length <= 1) return [...maps.app.values()].reduce((sum, value) => sum + value, 0);
+  return maps.app.get(canonicalCropName(crop)) || 0;
 }
 
 function renderClosures() {
