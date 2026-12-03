@@ -79,7 +79,6 @@ let editingCampaignClosureId = "";
 let editingClosureFormId = "";
 let closureReturnView = "";
 let rotationShowAllCampaigns = false;
-let closureCropFilter = "Todos";
 let historyLotCropFilter = "Todos";
 let historyLotCampaignFilter = "Todos";
 const otherHistoryCrops = ["Lino", "Arveja", "Carinata", "Sorgo"];
@@ -1577,9 +1576,8 @@ function clearOrderFilters() {
 }
 
 function clearClosureFilters() {
-  closureCropFilter = "Todos";
-  const filter = document.querySelector("#closureCropFilter");
-  if (filter) filter.value = "Todos";
+  Object.keys(closureColumnFilters).forEach((column) => delete closureColumnFilters[column]);
+  closeClosureFilterPopover();
   renderClosures();
 }
 
@@ -1605,7 +1603,7 @@ function initializeFilterClearTools() {
   ensureFilterClearButton(".deposit-filters", "clearDepositFilters", "Limpiar", clearDepositFilters);
   ensureFilterClearButton(".order-filters", "clearOrderFilters", "Limpiar", clearOrderFilters);
   ensureFilterClearButton(document.querySelector("#historyLotCropFilter")?.closest(".panel-actions"), "clearHistoryLotFilters", "Limpiar", clearHistoryLotFilters);
-  ensureFilterClearButton(document.querySelector("#closureCropFilter")?.closest(".panel-header"), "clearClosureFilters", "Limpiar", clearClosureFilters);
+  ensureFilterClearButton(document.querySelector("#closuresTable")?.closest(".panel")?.querySelector(".panel-header"), "clearClosureFilters", "Limpiar", clearClosureFilters);
   ensureFilterClearButton(document.querySelector("#costCategoryDetail")?.closest(".panel")?.querySelector(".panel-header"), "clearCostCategoryFilter", "Limpiar filtro", clearCostCategoryFilter);
 }
 
@@ -7090,28 +7088,40 @@ function applicationCostForLot(lotId, campaign = "", crop = "") {
   return maps.app.get(canonicalCropName(crop)) || 0;
 }
 
-function renderClosures() {
-  const filter = document.querySelector("#closureCropFilter");
-  const crops = Array.from(new Set(data.closures.map((closure) => closure.crop).filter(Boolean))).sort();
-  if (filter) {
-    const current = closureCropFilter;
-    filter.innerHTML = `<option>Todos</option>${crops.map((crop) => `<option>${crop}</option>`).join("")}`;
-    filter.value = crops.includes(current) ? current : "Todos";
-    closureCropFilter = filter.value;
-  }
-  const visibleClosures = data.closures
-    .filter((closure) => closureCropFilter === "Todos" || closure.crop === closureCropFilter);
+// ===== Rendimientos históricos: filtros por columna estilo Excel y fila de totales =====
+const CLOSURE_FILTER_COLUMNS = {
+  lot: { label: "Lote", value: (closure) => String(findLot(closure)?.name || closure.lotName || closure.lote || closure.lotId || "Sin lote").trim() },
+  campaign: { label: "Campaña", value: (closure) => String(closure.campaign || "").trim() },
+  crop: { label: "Cultivo", value: (closure) => String(closure.crop || "").trim() },
+  enso: { label: "ENSO", value: (closure) => String(closure.enso || "").trim() }
+};
+// Columna -> Set con los valores que se muestran. Sin entrada = se muestran todos.
+const closureColumnFilters = {};
 
-  document.querySelector("#closuresTable").innerHTML = visibleClosures
+function closureMatchesFilters(closure, exceptColumn = "") {
+  return Object.entries(closureColumnFilters).every(([column, allowed]) =>
+    column === exceptColumn || !allowed || allowed.has(closureFilterKey(CLOSURE_FILTER_COLUMNS[column].value(closure))));
+}
+
+// Como en Excel, el filtro no distingue mayúsculas ni acentos ("El Niño" y "EL NIÑO" son el mismo valor).
+function closureFilterKey(value) {
+  return normalizeName(value).replace(/\s+/g, " ");
+}
+
+function renderClosures() {
+  const visibleClosures = data.closures.filter((closure) => closureMatchesFilters(closure));
+  const rows = visibleClosures
     .slice()
-    .sort((a, b) => String(b.campaign || "").localeCompare(String(a.campaign || "")))
+    .sort((a, b) => String(b.campaign || "").localeCompare(String(a.campaign || "")));
+
+  document.querySelector("#closuresTable").innerHTML = rows
     .map((closure) => `
       <tr>
-        <td>${findLot(closure)?.name || closure.lotName || closure.lote || closure.lotId || "Sin lote"}</td>
-        <td>${closure.campaign}</td>
-        <td>${closure.crop}</td>
-        <td>${closure.variety || "-"}</td>
-        <td>${closure.enso || "-"}</td>
+        <td>${escapeHtml(CLOSURE_FILTER_COLUMNS.lot.value(closure))}</td>
+        <td>${escapeHtml(closure.campaign || "-")}</td>
+        <td>${escapeHtml(closure.crop || "-")}</td>
+        <td>${escapeHtml(closure.variety || "-")}</td>
+        <td>${escapeHtml(closure.enso || "-")}</td>
         <td>${numberOptional(closure.kgHarvested)}</td>
         <td>${numberOptional(closureYield(closure))}</td>
         <td>${moneyOptional(closure.income)}</td>
@@ -7119,7 +7129,131 @@ function renderClosures() {
         <td>${moneyOptional(closureMarginHa(closure))}</td>
       </tr>
     `)
-    .join("") || `<tr><td colspan="10">No hay cierres cargados.</td></tr>`;
+    .join("") || `<tr><td colspan="10">${data.closures.length ? "Ningún cierre coincide con los filtros." : "No hay cierres cargados."}</td></tr>`;
+
+  // Totales de lo que se ve. Rinde y margen/ha: promedio ponderado por hectárea (kg totales / ha totales).
+  const harvested = rows.filter((closure) => parseDecimal(closure.kgHarvested) > 0 && parseDecimal(closure.hectares) > 0);
+  const kg = harvested.reduce((sum, closure) => sum + parseDecimal(closure.kgHarvested), 0);
+  const harvestedHa = harvested.reduce((sum, closure) => sum + parseDecimal(closure.hectares), 0);
+  const income = rows.reduce((sum, closure) => sum + parseDecimal(closure.income), 0);
+  const withMargin = rows.filter((closure) => closureGrossMargin(closure) !== "");
+  const margin = withMargin.reduce((sum, closure) => sum + closureGrossMargin(closure), 0);
+  const marginHa = withMargin.reduce((sum, closure) => sum + (parseDecimal(closure.hectares) || parseDecimal(findLot(closure)?.hectares)), 0);
+  const totals = document.querySelector("#closuresTotals");
+  if (totals) {
+    totals.innerHTML = rows.length ? `
+      <tr class="totals-row">
+        <td colspan="5">Total (${rows.length} cierre${rows.length === 1 ? "" : "s"})</td>
+        <td>${kg ? number(kg) : "-"}</td>
+        <td title="Promedio ponderado por hectárea: kg totales / ha cosechadas">${harvestedHa ? `${number(kg / harvestedHa)} <small>prom.</small>` : "-"}</td>
+        <td>${income ? money(income) : "-"}</td>
+        <td>${withMargin.length ? money(margin) : "-"}</td>
+        <td title="Margen total / ha">${marginHa ? `${money(margin / marginHa)} <small>prom.</small>` : "-"}</td>
+      </tr>` : "";
+  }
+
+  document.querySelectorAll("[data-closure-filter]").forEach((button) => {
+    button.classList.toggle("active", Boolean(closureColumnFilters[button.dataset.closureFilter]));
+  });
+  const note = document.querySelector("#closureFilterNote");
+  if (note) {
+    const active = Object.keys(closureColumnFilters).map((column) => CLOSURE_FILTER_COLUMNS[column].label);
+    note.textContent = active.length ? `Filtrado por ${active.join(", ")}: ${rows.length} de ${data.closures.length}` : "";
+  }
+}
+
+function closeClosureFilterPopover() {
+  document.querySelector("#closureFilterPopover")?.remove();
+}
+
+function openClosureFilterPopover(button) {
+  const column = button.dataset.closureFilter;
+  const config = CLOSURE_FILTER_COLUMNS[column];
+  const alreadyOpen = document.querySelector("#closureFilterPopover")?.dataset.column === column;
+  closeClosureFilterPopover();
+  if (alreadyOpen) return;
+  // Como en Excel: la lista muestra los valores que quedan con los filtros de las otras columnas.
+  const labels = new Map();
+  data.closures.filter((closure) => closureMatchesFilters(closure, column)).forEach((closure) => {
+    const label = config.value(closure);
+    const key = closureFilterKey(label);
+    const previous = labels.get(key);
+    // Se muestra la forma escrita en minúsculas/mayúsculas normales antes que la toda en mayúsculas.
+    if (previous === undefined || (previous === previous.toUpperCase() && label !== label.toUpperCase())) labels.set(key, label);
+  });
+  const values = [...labels.keys()].sort((a, b) => (column === "campaign" ? b.localeCompare(a) : a.localeCompare(b, "es")));
+  const current = closureColumnFilters[column];
+  const popover = document.createElement("div");
+  popover.id = "closureFilterPopover";
+  popover.className = "column-filter-popover";
+  popover.dataset.column = column;
+  popover.innerHTML = `
+    <input type="search" placeholder="Buscar" aria-label="Buscar ${escapeHtml(config.label)}" />
+    <label class="column-filter-all"><input type="checkbox" data-filter-all /> (Seleccionar todo)</label>
+    <div class="column-filter-list">
+      ${values.map((value, index) => `<label data-filter-text="${escapeHtml(value)}"><input type="checkbox" data-filter-index="${index}" ${!current || current.has(value) ? "checked" : ""} /> ${value ? escapeHtml(labels.get(value)) : "<em>(Vacías)</em>"}</label>`).join("")}
+    </div>
+    <div class="form-actions">
+      <button class="link-button" type="button" data-filter-cancel>Cancelar</button>
+      <button type="button" data-filter-ok>Aceptar</button>
+    </div>`;
+  document.body.appendChild(popover);
+  const rect = button.getBoundingClientRect();
+  popover.style.top = `${rect.bottom + window.scrollY + 4}px`;
+  popover.style.left = `${Math.max(8, Math.min(rect.left + window.scrollX, window.scrollX + document.documentElement.clientWidth - popover.offsetWidth - 8))}px`;
+
+  const items = () => [...popover.querySelectorAll("[data-filter-index]")];
+  const visibleItems = () => items().filter((input) => !input.closest("label").hidden);
+  const allBox = popover.querySelector("[data-filter-all]");
+  const okButton = popover.querySelector("[data-filter-ok]");
+  const refreshAll = () => {
+    const visible = visibleItems();
+    const checked = visible.filter((input) => input.checked).length;
+    allBox.checked = visible.length > 0 && checked === visible.length;
+    allBox.indeterminate = checked > 0 && checked < visible.length;
+    okButton.disabled = checked === 0;
+  };
+  popover.querySelector('input[type="search"]').addEventListener("input", (event) => {
+    const text = normalizeName(event.target.value);
+    items().forEach((input) => {
+      const label = input.closest("label");
+      label.hidden = Boolean(text) && !label.dataset.filterText.includes(text);
+      // Al buscar, como en Excel, quedan marcados solo los que coinciden.
+      if (text) input.checked = !label.hidden;
+    });
+    refreshAll();
+  });
+  allBox.addEventListener("change", () => {
+    visibleItems().forEach((input) => { input.checked = allBox.checked; });
+    refreshAll();
+  });
+  items().forEach((input) => input.addEventListener("change", refreshAll));
+  popover.querySelector("[data-filter-cancel]").addEventListener("click", closeClosureFilterPopover);
+  okButton.addEventListener("click", () => {
+    const selected = new Set(visibleItems().filter((input) => input.checked).map((input) => values[Number(input.dataset.filterIndex)]));
+    if (selected.size === values.length) delete closureColumnFilters[column];
+    else closureColumnFilters[column] = selected;
+    closeClosureFilterPopover();
+    renderClosures();
+  });
+  refreshAll();
+  popover.querySelector('input[type="search"]').focus();
+}
+
+function bindClosureColumnFilters() {
+  document.querySelectorAll("[data-closure-filter]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openClosureFilterPopover(button);
+    });
+  });
+  document.addEventListener("click", (event) => {
+    const popover = document.querySelector("#closureFilterPopover");
+    if (popover && !popover.contains(event.target)) closeClosureFilterPopover();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeClosureFilterPopover();
+  });
 }
 
 // ===== Fase 3: fotos completas a Drive =====
@@ -8084,10 +8218,7 @@ function bindRotationTools() {
 }
 
 function bindClosureTools() {
-  document.querySelector("#closureCropFilter")?.addEventListener("change", (event) => {
-    closureCropFilter = event.target.value;
-    renderClosures();
-  });
+  bindClosureColumnFilters();
   document.querySelector("#historyLotCropFilter")?.addEventListener("change", (event) => {
     historyLotCropFilter = event.target.value;
     renderHistoryLotDetail();

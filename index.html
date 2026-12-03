@@ -6,7 +6,7 @@
     <title>Gestión Agro SAGRO SRL</title>
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="apple-touch-icon" href="icons/icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=20261203-rinde-cultivo" />
+    <link rel="stylesheet" href="styles.css?v=20261203-filtros-cierre" />
   </head>
   <body>
     <div class="app-shell">
@@ -701,20 +701,18 @@
               <h2>Rendimientos históricos</h2>
               <div class="panel-actions">
                 <button class="link-button primary-action" id="newClosureButton" type="button">Nuevo cierre</button>
-                <label class="inline-select">Cultivo
-                  <select id="closureCropFilter"></select>
-                </label>
+                <span class="panel-note" id="closureFilterNote"></span>
               </div>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Lote</th>
-                    <th>Campaña</th>
-                    <th>Cultivo</th>
+                    <th><button class="th-filter" data-closure-filter="lot" type="button">Lote <span>▾</span></button></th>
+                    <th><button class="th-filter" data-closure-filter="campaign" type="button">Campaña <span>▾</span></button></th>
+                    <th><button class="th-filter" data-closure-filter="crop" type="button">Cultivo <span>▾</span></button></th>
                     <th>Var./Híb.</th>
-                    <th>ENSO</th>
+                    <th><button class="th-filter" data-closure-filter="enso" type="button">ENSO <span>▾</span></button></th>
                     <th>Kg cosechados</th>
                     <th>Rinde kg/ha</th>
                     <th>Ingreso bruto</th>
@@ -723,6 +721,7 @@
                   </tr>
                 </thead>
                 <tbody id="closuresTable"></tbody>
+                <tfoot id="closuresTotals"></tfoot>
               </table>
             </div>
           </section>
@@ -747,6 +746,6 @@
       </form>
     </dialog>
 
-    <script src="app.js?v=20261203-rinde-cultivo"></script>
+    <script src="app.js?v=20261203-filtros-cierre"></script>
   </body>
 </html>
