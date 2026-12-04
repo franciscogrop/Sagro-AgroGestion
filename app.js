@@ -5216,9 +5216,36 @@ function productForInvoiceLine(item) {
   return scored[0].product;
 }
 
-function openDepositFromAdminImport() {
+function showAdminImportWarning(message) {
+  let box = document.querySelector("#adminImportWarning");
+  if (!box) {
+    box = document.createElement("p");
+    box.id = "adminImportWarning";
+    box.className = "admin-import-note admin-import-warning";
+    document.querySelector("#stock")?.prepend(box);
+  }
+  box.textContent = message;
+  showToast(message, 9000);
+}
+
+async function openDepositFromAdminImport() {
   const payload = decodeAdminImport(window.location.hash);
   if (!payload) return false;
+  // En un navegador donde la app de campo nunca se conectó no están los productos: el ingreso crearía productos repetidos.
+  // Se pide conectar primero y la factura queda esperando en la dirección (al recargar se completa).
+  if (!syncConfig.apiKey) {
+    switchView("stock");
+    showAdminImportWarning("Esta app de campo todavía no está conectada en este navegador, así que no tiene tus productos. Abrí ☰ → Sincronización, cargá la clave de acceso (la misma que usás en el celular) y tocá Guardar. Cuando termine de bajar los datos, recargá la página (F5) y la factura se completa sola.");
+    return false;
+  }
+  if (!data.products.length) {
+    try { await pullRemoteData(); } catch { /* si no responde, se avisa abajo */ }
+    if (!data.products.length) {
+      switchView("stock");
+      showAdminImportWarning("No se pudieron bajar tus productos de la planilla. Revisá la conexión y recargá la página (F5): la factura se completa cuando estén los productos.");
+      return false;
+    }
+  }
   try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* opcional */ }
   switchView("stock");
   openProductFormForNew();
