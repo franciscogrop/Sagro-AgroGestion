@@ -5127,6 +5127,7 @@ function cancelClosureForm() {
 }
 
 function openProductFormForNew() {
+  document.querySelector("#adminImportNote")?.remove();
   const form = document.querySelector("#productForm");
   const band = document.querySelector("#productFormBand");
   if (!form || !band) return;
@@ -5143,6 +5144,76 @@ function openProductFormForNew() {
   band.classList.remove("hidden-panel");
   band.scrollIntoView({ behavior: "smooth", block: "start" });
   form.elements.receiptNumber?.focus();
+}
+
+// ===== Ingreso armado desde la app de administración (factura leída con IA) =====
+// La app de administración abre esta app con #importar=<datos>. Los datos viajan solo en la dirección,
+// se cargan en el formulario de ingreso y no se guarda nada hasta que se toca «Guardar ingreso».
+function decodeAdminImport(hash) {
+  const match = String(hash || "").match(/[#&]importar=([A-Za-z0-9_-]+)/);
+  if (!match) return null;
+  try {
+    const base64 = match[1].replace(/-/g, "+").replace(/_/g, "/");
+    const json = decodeURIComponent(escape(atob(base64 + "===".slice((base64.length + 3) % 4))));
+    const payload = JSON.parse(json);
+    return payload && payload.v === 1 ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+function decimalText(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number !== 0 ? String(Math.round(number * 10000) / 10000).replace(".", ",") : "";
+}
+
+function openDepositFromAdminImport() {
+  const payload = decodeAdminImport(window.location.hash);
+  if (!payload) return false;
+  try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* opcional */ }
+  switchView("stock");
+  openProductFormForNew();
+  const form = document.querySelector("#productForm");
+  if (!form) return false;
+  const set = (name, value) => { if (form.elements[name] && value !== undefined && value !== null && value !== "") form.elements[name].value = value; };
+  set("voucherType", VOUCHER_TYPES.includes(payload.voucherType) ? payload.voucherType : "Factura A");
+  form.elements.voucherType?.dispatchEvent(new Event("change"));
+  set("receiptNumber", payload.number);
+  set("receiptDate", /^\d{4}-\d{2}-\d{2}$/.test(payload.date || "") ? payload.date : "");
+  set("dueDate", /^\d{4}-\d{2}-\d{2}$/.test(payload.dueDate || "") ? payload.dueDate : "");
+  set("supplier", payload.supplier);
+  set("currency", payload.currency === "ARS" ? "ARS" : "USD");
+  form.elements.currency?.dispatchEvent(new Event("change"));
+  set("fxRate", decimalText(payload.fxRate));
+  set("perceptionVat", decimalText(payload.perceptionVat));
+  set("perceptionIibb", decimalText(payload.perceptionIibb));
+  set("otherCharges", decimalText(payload.otherCharges));
+  const lines = Array.isArray(payload.lines) && payload.lines.length ? payload.lines : [{}];
+  lines.forEach((item, index) => {
+    const product = matchingProductByName(item.name);
+    const values = {
+      name: product ? product.name : String(item.name || ""),
+      type: ["Herbicida", "Insecticida", "Fungicida", "Fertilizante", "Semilla", "Coadyuvantes", "Curasemilla", "Otro"].includes(item.type) ? item.type : "Otro",
+      unit: product?.unit || String(item.unit || ""),
+      quantity: decimalText(item.quantity),
+      unitCost: decimalText(item.unitCost),
+      vatRate: ["10.5", "21", "27", "0"].includes(String(item.vatRate)) ? String(item.vatRate) : ""
+    };
+    if (index === 0) setDepositLineValues(depositProductLines()[0], values);
+    else addDepositProductLine(values);
+  });
+  syncDepositLineButtons();
+  updateVoucherTotals();
+  let note = document.querySelector("#adminImportNote");
+  if (!note) {
+    note = document.createElement("p");
+    note.id = "adminImportNote";
+    note.className = "admin-import-note";
+    form.before(note);
+  }
+  note.textContent = "Datos leídos de la factura por la app de administración. Elegí cada producto de la lista (o dejalo como producto nuevo), completá el depósito, revisá cantidades y precios, y tocá «Guardar ingreso».";
+  form.elements.warehouse?.focus();
+  return true;
 }
 
 function openOrderFormForNew() {
@@ -8366,3 +8437,5 @@ applyClosureDefaults(document.querySelector("#closureForm"), true);
 if (syncConfig.apiUrl && navigator.onLine !== false) {
   window.setTimeout(() => syncPending(), 400);
 }
+openDepositFromAdminImport();
+window.addEventListener("hashchange", () => openDepositFromAdminImport());
