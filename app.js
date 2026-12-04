@@ -1308,6 +1308,11 @@ function findDepositProductMatch(values, excludedId = "") {
   const target = productLogicalKey(values);
   const exact = data.products.find((product) => product.id !== excludedId && productLogicalKey(product) === target);
   if (exact) return exact;
+  // Sin depósito: si hay un solo producto con ese nombre y unidad, el ingreso va a ese (no se crea otro igual).
+  if (!String(values.warehouse || "").trim()) {
+    const sameStock = data.products.filter((product) => product.id !== excludedId && productStockKey(product) === productStockKey(values));
+    if (sameStock.length === 1) return sameStock[0];
+  }
   return values.unit || values.warehouse ? null : matchingProductByName(values.name, excludedId);
 }
 
@@ -1668,6 +1673,8 @@ async function handleDepositProductSubmit(event) {
     const existing = editingProductId
       ? data.products.find((product) => product.id === editingProductId)
       : findDepositProductMatch(values);
+    // Si no se indicó depósito, el producto existente conserva el suyo.
+    if (!editingProductId && existing && !values.warehouse) values.warehouse = existing.warehouse || "";
     if (!editingProductId && existing && shared.receiptNumber && hasReceiptNumber(existing, shared.receiptNumber)) {
       showToast(`El remito ${shared.receiptNumber} ya está cargado para ${line.name}`);
       return;
@@ -5232,9 +5239,11 @@ function openDepositFromAdminImport() {
   set("otherCharges", decimalText(payload.otherCharges));
   const lines = Array.isArray(payload.lines) && payload.lines.length ? payload.lines : [{}];
   const matches = [];
+  const matchedWarehouses = new Set();
   lines.forEach((item, index) => {
     const product = productForInvoiceLine(item);
     if (item.invoiceText) matches.push({ invoiceText: item.invoiceText, product: product?.name || "" });
+    if (product) matchedWarehouses.add(String(product.warehouse || "").trim());
     const values = {
       name: product ? product.name : String(item.name || ""),
       type: ["Herbicida", "Insecticida", "Fungicida", "Fertilizante", "Semilla", "Coadyuvantes", "Curasemilla", "Otro"].includes(item.type) ? item.type : "Otro",
@@ -5258,6 +5267,8 @@ function openDepositFromAdminImport() {
   });
   syncDepositLineButtons();
   updateVoucherTotals();
+  // El depósito no se pregunta: si los productos reconocidos están en un mismo depósito, se usa ese.
+  if (matchedWarehouses.size === 1 && form.elements.warehouse) form.elements.warehouse.value = [...matchedWarehouses][0];
   let note = document.querySelector("#adminImportNote");
   if (!note) {
     note = document.createElement("p");
@@ -5266,8 +5277,8 @@ function openDepositFromAdminImport() {
     form.before(note);
   }
   const pending = matches.filter((match) => !match.product).length;
-  note.textContent = `Datos leídos de la factura por la app de administración. ${matches.length && !pending ? "Todos los productos se reconocieron como productos que ya tenés." : pending ? `${pending === 1 ? "Un producto no se reconoció" : `${pending} productos no se reconocieron`}: elegilo de la lista si ya lo tenés (la app lo recuerda para la próxima) o dejalo como producto nuevo.` : ""} Completá el depósito, revisá cantidades y precios, y tocá «Guardar ingreso».`;
-  form.elements.warehouse?.focus();
+  note.textContent = `Datos leídos de la factura por la app de administración. ${matches.length && !pending ? "Todos los productos se reconocieron como productos que ya tenés." : pending ? `${pending === 1 ? "Un producto no se reconoció" : `${pending} productos no se reconocieron`}: elegilo de la lista si ya lo tenés (la app lo recuerda para la próxima) o dejalo como producto nuevo.` : ""} Revisá y tocá «Guardar ingreso».`;
+  form.querySelector('button[type="submit"]')?.focus();
   return true;
 }
 
