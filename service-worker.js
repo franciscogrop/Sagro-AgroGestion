@@ -1,4 +1,4 @@
-const CACHE_NAME = "gestion-agro-cache-v136-factura-ia";
+const CACHE_NAME = "gestion-agro-cache-v137-factura-ia-2";
 const ASSETS = [
   "./",
   "./index.html",

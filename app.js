@@ -1494,12 +1494,20 @@ function initializeVoucherFields(form, line, linesWrap) {
 
 function voucherTotalsFromForm(form) {
   const lines = depositProductLines().map(depositLineValues).filter((item) => item.name);
-  const net = lines.reduce((sum, item) => sum + parseDecimal(item.quantity) * parseDecimal(item.unitCost), 0);
-  const vat = lines.reduce((sum, item) => sum + parseDecimal(item.quantity) * parseDecimal(item.unitCost) * parseDecimal(item.vatRate) / 100, 0);
+  const round = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+  // Como en la factura: cada renglón se redondea a centavos y el IVA se calcula sobre el neto de cada alícuota.
+  const byRate = new Map();
+  let net = 0;
+  lines.forEach((item) => {
+    const lineNet = round(parseDecimal(item.quantity) * parseDecimal(item.unitCost));
+    net += lineNet;
+    const rate = parseDecimal(item.vatRate);
+    byRate.set(rate, (byRate.get(rate) || 0) + lineNet);
+  });
+  const vat = [...byRate.entries()].reduce((sum, [rate, rateNet]) => sum + round(rateNet * rate / 100), 0);
   const perceptionVat = parseDecimal(form.elements.perceptionVat?.value);
   const perceptionIibb = parseDecimal(form.elements.perceptionIibb?.value);
   const otherCharges = parseDecimal(form.elements.otherCharges?.value);
-  const round = (value) => Math.round(value * 100) / 100;
   return { lines, net: round(net), vat: round(vat), perceptionVat: round(perceptionVat), perceptionIibb: round(perceptionIibb), otherCharges: round(otherCharges), total: round(net + vat + perceptionVat + perceptionIibb + otherCharges) };
 }
 
@@ -5164,7 +5172,41 @@ function decodeAdminImport(hash) {
 
 function decimalText(value) {
   const number = Number(value);
-  return Number.isFinite(number) && number !== 0 ? String(Math.round(number * 10000) / 10000).replace(".", ",") : "";
+  return Number.isFinite(number) && number !== 0 ? String(Math.round(number * 1e6) / 1e6).replace(".", ",") : "";
+}
+
+// Lo que se elige para un renglón de factura se recuerda en este dispositivo:
+// la próxima vez que llegue el mismo texto de factura, se usa el mismo producto.
+const invoiceAliasKey = "gestion-agro-invoice-aliases-v1";
+const aliasWiredInputs = new WeakSet();
+function invoiceAliases() {
+  try { return JSON.parse(localStorage.getItem(invoiceAliasKey) || "{}") || {}; } catch { return {}; }
+}
+function rememberInvoiceAlias(invoiceText, productName) {
+  const key = normalizeName(invoiceText);
+  if (!key || !productName || normalizeName(productName) === key) return;
+  const aliases = invoiceAliases();
+  aliases[key] = productName;
+  try { localStorage.setItem(invoiceAliasKey, JSON.stringify(aliases)); } catch { /* opcional */ }
+}
+// Busca un producto existente: nombre exacto, uno ya elegido antes para ese texto, o el más parecido.
+function productForInvoiceLine(item) {
+  const exact = matchingProductByName(item.name);
+  if (exact) return exact;
+  const remembered = invoiceAliases()[normalizeName(item.invoiceText || item.name)];
+  if (remembered && matchingProductByName(remembered)) return matchingProductByName(remembered);
+  const words = (value) => normalizeName(value).replace(/[^a-z0-9%]+/g, " ").split(" ").filter((word) => word.length >= 3 && !["agroq", "lts", "por", "bidon", "bolsa", "fert"].includes(word));
+  const target = new Set(words(item.invoiceText || item.name));
+  if (!target.size) return null;
+  const scored = data.products.map((product) => {
+    const own = words(product.name);
+    const hits = own.filter((word) => target.has(word) || [...target].some((other) => other.length >= 4 && (other.startsWith(word) || word.startsWith(other)))).length;
+    return { product, score: own.length ? hits / own.length : 0, hits };
+  }).filter((row) => row.hits >= Math.min(2, words(row.product.name).length) && row.score >= 0.6).sort((a, b) => b.score - a.score || b.hits - a.hits);
+  if (!scored.length) return null;
+  // Si hay dos igual de parecidos (por ejemplo, la misma urea en dos depósitos), no se adivina.
+  if (scored[1] && scored[1].score === scored[0].score && normalizeName(scored[1].product.name) !== normalizeName(scored[0].product.name)) return null;
+  return scored[0].product;
 }
 
 function openDepositFromAdminImport() {
@@ -5189,8 +5231,10 @@ function openDepositFromAdminImport() {
   set("perceptionIibb", decimalText(payload.perceptionIibb));
   set("otherCharges", decimalText(payload.otherCharges));
   const lines = Array.isArray(payload.lines) && payload.lines.length ? payload.lines : [{}];
+  const matches = [];
   lines.forEach((item, index) => {
-    const product = matchingProductByName(item.name);
+    const product = productForInvoiceLine(item);
+    if (item.invoiceText) matches.push({ invoiceText: item.invoiceText, product: product?.name || "" });
     const values = {
       name: product ? product.name : String(item.name || ""),
       type: ["Herbicida", "Insecticida", "Fungicida", "Fertilizante", "Semilla", "Coadyuvantes", "Curasemilla", "Otro"].includes(item.type) ? item.type : "Otro",
@@ -5201,6 +5245,16 @@ function openDepositFromAdminImport() {
     };
     if (index === 0) setDepositLineValues(depositProductLines()[0], values);
     else addDepositProductLine(values);
+    const line = depositProductLines()[index];
+    const nameInput = line?.querySelector('[name="name"]');
+    if (nameInput && item.invoiceText) {
+      nameInput.title = `En la factura: ${item.invoiceText}`;
+      if (!aliasWiredInputs.has(nameInput)) {
+        aliasWiredInputs.add(nameInput);
+        nameInput.addEventListener("change", () => { if (nameInput.dataset.invoiceText && matchingProductByName(nameInput.value)) rememberInvoiceAlias(nameInput.dataset.invoiceText, nameInput.value); });
+      }
+      nameInput.dataset.invoiceText = item.invoiceText;
+    }
   });
   syncDepositLineButtons();
   updateVoucherTotals();
@@ -5211,7 +5265,8 @@ function openDepositFromAdminImport() {
     note.className = "admin-import-note";
     form.before(note);
   }
-  note.textContent = "Datos leídos de la factura por la app de administración. Elegí cada producto de la lista (o dejalo como producto nuevo), completá el depósito, revisá cantidades y precios, y tocá «Guardar ingreso».";
+  const pending = matches.filter((match) => !match.product).length;
+  note.textContent = `Datos leídos de la factura por la app de administración. ${matches.length && !pending ? "Todos los productos se reconocieron como productos que ya tenés." : pending ? `${pending === 1 ? "Un producto no se reconoció" : `${pending} productos no se reconocieron`}: elegilo de la lista si ya lo tenés (la app lo recuerda para la próxima) o dejalo como producto nuevo.` : ""} Completá el depósito, revisá cantidades y precios, y tocá «Guardar ingreso».`;
   form.elements.warehouse?.focus();
   return true;
 }
