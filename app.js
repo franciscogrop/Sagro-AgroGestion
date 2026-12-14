@@ -117,6 +117,7 @@ function loadData() {
   const loaded = saved ? { ...base, ...JSON.parse(saved) } : base;
   loaded.applications = uniqueApplicationRows(loaded.applications || []);
   loaded.vouchers = Array.isArray(loaded.vouchers) ? loaded.vouchers.map(parseVoucherRecord) : [];
+  loaded.adminVouchers = Array.isArray(loaded.adminVouchers) ? loaded.adminVouchers.map(parseVoucherRecord) : [];
   normalizeCampaignRecords(loaded);
   return loaded;
 }
@@ -333,7 +334,8 @@ function syncTableLabel(table) {
     monitors: "Monitoreo",
     applications: "Aplicación",
     closures: "Cierre",
-    vouchers: "Comprobante"
+    vouchers: "Comprobante",
+    adminVouchers: "Comprobante de administración"
   };
   return labels[table] || table;
 }
@@ -346,7 +348,8 @@ function syncCollection(table) {
     monitors: data.monitors,
     applications: data.applications,
     closures: data.closures,
-    vouchers: data.vouchers || []
+    vouchers: data.vouchers || [],
+    adminVouchers: data.adminVouchers || []
   };
   return collectionByTable[table] || [];
 }
@@ -809,11 +812,13 @@ function pullRemoteDataOnce(timeoutMs) {
 // mientras el celular tiene registros ya sincronizados, NO se borra nada local y se avisa.
 function mergeRemoteData(remote, missingTables = []) {
   averageCostVersion += 1;
-  const tables = ["lots", "products", "orders", "monitors", "applications", "closures", "vouchers"];
+  const tables = ["lots", "products", "orders", "monitors", "applications", "closures", "vouchers", "adminVouchers"];
+  // Comprobantes y comprobantes de administración son pestañas opcionales: si faltan no se avisa.
+  const optionalTables = ["vouchers", "adminVouchers"];
   const skipped = [];
   tables.forEach((table) => {
     if (!Array.isArray(remote[table])) {
-      if (table !== "vouchers") skipped.push(table);
+      if (!optionalTables.includes(table)) skipped.push(table);
       return;
     }
     const rows = remote[table].filter((row) => row && row.id);
@@ -821,7 +826,7 @@ function mergeRemoteData(remote, missingTables = []) {
     const isPending = (item) => item?._syncStatus === "pending" || item?._syncStatus === "delete-pending";
     const syncedLocal = current.filter((item) => item?.id && !isPending(item)).length;
     if (missingTables.includes(table) || (!rows.length && syncedLocal >= 3)) {
-      if (table !== "vouchers") skipped.push(table);
+      if (!optionalTables.includes(table)) skipped.push(table);
       return;
     }
     const remoteKeys = new Set(rows.map((row) => recordMergeKey(table, row)));
@@ -843,7 +848,7 @@ function mergeRemoteData(remote, missingTables = []) {
       if (isPending(item)) return true;
       return remoteKeys.has(recordMergeKey(table, item));
     });
-    data[table] = table === "applications" ? uniqueApplicationRows(filtered) : table === "vouchers" ? filtered.map(parseVoucherRecord) : filtered;
+    data[table] = table === "applications" ? uniqueApplicationRows(filtered) : optionalTables.includes(table) ? filtered.map(parseVoucherRecord) : filtered;
   });
   normalizeCampaignRecords(data);
   data.products.forEach(recalculateApplicationsForProduct);
@@ -1098,7 +1103,7 @@ function receiptGroupFromRows(rows) {
 
 function datedReceiptEntries(product) {
   return receiptEntries(product)
-    .filter((entry) => entry.detailed && entry.date)
+    .filter((entry) => entry.detailed && entry.date && parseDecimal(entry.quantity) >= 0)
     .map((entry) => ({ ...entry, parsedUnitCost: parseDecimal(entry.unitCost) }))
     .sort((a, b) => String(a.date).localeCompare(String(b.date)));
 }
@@ -1122,7 +1127,10 @@ function weightedAverageCost(product, date) {
     const entries = receiptEntriesForProduct(item).filter((entry) => entry.detailed && entry.date);
     const initial = initialStock(item);
     const openingEvent = initial > 0 ? [{ type: "in", date: "", quantity: initial, cost: parseDecimal(item.unitCost) }] : [];
-    if (entries.length) return [...openingEvent, ...entries.map((entry) => ({ type: "in", date: entry.date, quantity: parseDecimal(entry.quantity), cost: parseDecimal(entry.unitCost) }))];
+    // Una nota de crédito (cantidad negativa) es una salida: no cambia el promedio.
+    if (entries.length) return [...openingEvent, ...entries.map((entry) => parseDecimal(entry.quantity) < 0
+      ? { type: "out", date: entry.date, quantity: -parseDecimal(entry.quantity) }
+      : { type: "in", date: entry.date, quantity: parseDecimal(entry.quantity), cost: parseDecimal(entry.unitCost) })];
     if (openingEvent.length) return openingEvent;
     const opening = parseDecimal(item.quantity);
     return opening > 0 ? [{ type: "in", date: "", quantity: opening, cost: parseDecimal(item.unitCost) }] : [];
@@ -1157,8 +1165,10 @@ function unitCostForProductDate(product, date, fallbackCost = "") {
   const dated = datedReceiptEntries(product);
   const eligible = dated.filter((entry) => !date || entry.date <= date);
   if (eligible.length) return eligible[eligible.length - 1].parsedUnitCost;
-  if (fallbackCost !== "" && fallbackCost != null) return parseDecimal(fallbackCost);
+  // Orden anterior a la primera compra cargada (se sembró con mercadería cuyo remito llegó después):
+  // vale el precio de esa primera compra, no el costo viejo guardado en la aplicación.
   if (dated.length) return dated[0].parsedUnitCost;
+  if (fallbackCost !== "" && fallbackCost != null) return parseDecimal(fallbackCost);
   return parseDecimal(product.unitCost);
 }
 
@@ -1432,7 +1442,13 @@ function initializeDepositFormLayout() {
 // ===== Comprobantes de compra (factura / remito) =====
 // Cada ingreso al depósito guarda además el comprobante completo (tipo, IVA, percepciones, vencimiento),
 // para que la app de administración lo importe sin volver a cargarlo.
-const VOUCHER_TYPES = ["Factura A", "Factura B", "Factura C", "Remito", "Sin comprobante"];
+const VOUCHER_TYPES = ["Factura A", "Factura B", "Factura C", "Remito", "Nota de crédito A", "Nota de crédito B", "Nota de crédito C", "Sin comprobante"];
+// Nota de crédito: devolución al proveedor. Los productos salen del depósito (renglón con cantidad negativa).
+function isCreditNoteType(type) {
+  return /^nota de cr[eé]dito/i.test(String(type || ""));
+}
+// Comprobante de administración tomado para «Nuevo ingreso» (se marca como ingresado al guardar).
+let pendingAdminVoucherId = "";
 
 function defaultVatRate(type) {
   return /fertiliz|semilla|curasem|inoculant/i.test(String(type || "")) ? "10.5" : "21";
@@ -1487,7 +1503,7 @@ function initializeVoucherFields(form, line, linesWrap) {
   form.elements.currency.addEventListener("change", () => { const input = fxLabel.querySelector("input"); input.placeholder = form.elements.currency.value === "ARS" ? "Obligatorio en pesos" : "El que figura en la factura"; updateVoucherTotals(); });
   form.elements.voucherType.addEventListener("change", () => {
     const label = form.elements.receiptNumber.closest("label");
-    if (label?.firstChild) label.firstChild.textContent = form.elements.voucherType.value === "Remito" ? "Nro. de remito " : "Nro. de factura ";
+    if (label?.firstChild) label.firstChild.textContent = form.elements.voucherType.value === "Remito" ? "Nro. de remito " : isCreditNoteType(form.elements.voucherType.value) ? "Nro. de nota de crédito " : "Nro. de factura ";
   });
   form.addEventListener("input", (event) => {
     if (event.target.name === "type") { const vat = event.target.closest(".deposit-product-line")?.querySelector('[name="vatRate"]'); if (vat) vat.value = defaultVatRate(event.target.value); }
@@ -1655,7 +1671,15 @@ async function handleDepositProductSubmit(event) {
     return;
   }
   const toUsd = (value) => currency === "ARS" ? parseDecimal(value) / fxRate : parseDecimal(value);
-  if (!editingProductId) {
+  const creditNote = !editingProductId && isCreditNoteType(shared.voucherType);
+  if (creditNote) {
+    const unknown = lines.filter((line) => !findDepositProductMatch({ ...line, warehouse: shared.warehouse || "" }));
+    if (unknown.length) {
+      showToast(`La nota de crédito descuenta productos que ya están en el depósito. Elegí de la lista: ${unknown.map((line) => line.name).join(", ")}`, 8000);
+      return;
+    }
+  }
+  if (!editingProductId && !creditNote) {
     const duplicates = possibleDuplicatePurchases(lines, shared, toUsd);
     if (duplicates.length && !window.confirm(`Posible compra repetida:\n\n${duplicates.join("\n")}\n\n¿Es otra compra distinta y querés guardarla igual?`)) return;
   }
@@ -1681,7 +1705,7 @@ async function handleDepositProductSubmit(event) {
     }
     const receiptNumbers = editingProductId
       ? receiptText(existing)
-      : appendReceiptEntry(receiptText(existing), shared.receiptNumber, shared.receiptDate, line.quantity, toUsd(line.unitCost), shared.supplier, voucher?.id || "");
+      : appendReceiptEntry(receiptText(existing), shared.receiptNumber, shared.receiptDate, creditNote ? -parseDecimal(line.quantity) : line.quantity, toUsd(line.unitCost), shared.supplier, voucher?.id || "");
     const productId = existing?.id || uid("prod");
     if (voucher) voucher.lines.push({ productId, name: line.name, type: line.type, unit: line.unit, quantity: parseDecimal(line.quantity), unitPrice: parseDecimal(line.unitCost), vatRate: parseDecimal(line.vatRate || defaultVatRate(line.type)) });
     delete values.vatRate;
@@ -1689,7 +1713,7 @@ async function handleDepositProductSubmit(event) {
       ...(existing || {}),
       id: productId,
       ...values,
-      quantity: !editingProductId && existing ? baseStock(existing) + parseDecimal(line.quantity) : parseDecimal(line.quantity),
+      quantity: !editingProductId && existing ? baseStock(existing) + (creditNote ? -1 : 1) * parseDecimal(line.quantity) : parseDecimal(line.quantity),
       unitCost: editingProductId ? parseDecimal(line.unitCost) : toUsd(line.unitCost),
       receiptNumbers,
       supplier: shared.supplier || existing?.supplier || "",
@@ -1719,7 +1743,9 @@ async function handleDepositProductSubmit(event) {
     data.vouchers ||= [];
     data.vouchers.push(voucher);
     queueSyncVoucher(voucher);
+    if (pendingAdminVoucherId) markAdminVoucherTaken(pendingAdminVoucherId, voucher.id);
   }
+  pendingAdminVoucherId = "";
   saveData();
   if (receiptPhotoFull) await queuePhotoUploads(voucher ? "vouchers" : "products", voucher ? voucher.id : changed[0]?.id, [receiptPhotoFull]);
   editingProductId = "";
@@ -1735,7 +1761,7 @@ async function handleDepositProductSubmit(event) {
   document.querySelector("#cancelProductEdit")?.classList.remove("hidden-panel");
   document.querySelector("#productFormBand")?.classList.add("hidden-panel");
   renderAll();
-  showToast(changed.length > 1 ? `${changed.length} productos cargados en el remito` : wasEditing ? "Producto y costos actualizados" : "Ingreso guardado");
+  showToast(creditNote ? "Nota de crédito guardada: los productos salieron del depósito" : changed.length > 1 ? `${changed.length} productos cargados en el remito` : wasEditing ? "Producto y costos actualizados" : "Ingreso guardado");
 }
 
 function escapeHtml(value) {
@@ -1744,9 +1770,9 @@ function escapeHtml(value) {
 
 const formatDateValue = (value) => value ? dateShort(value) : "";
 
-function queueSyncVoucher(voucher, action = "append") {
+function queueSyncVoucher(voucher, action = "append", table = "vouchers") {
   const syncCopy = voucherForSync(voucher);
-  queueSync("vouchers", syncCopy, action);
+  queueSync(table, syncCopy, action);
   voucher.updatedAt = syncCopy.updatedAt;
   voucher._syncStatus = syncCopy._syncStatus;
   voucher._syncId = syncCopy._syncId;
@@ -1767,7 +1793,7 @@ function renderVouchers() {
       <td>${money(voucher, voucher.net)}</td>
       <td>${money(voucher, voucher.total)}</td>
       <td>${escapeHtml(voucher.dueDate ? formatDateValue(voucher.dueDate) : "")}</td>
-      <td>${voucher.type === "Remito" ? `<button class="link-button" type="button" data-convert-voucher="${escapeHtml(voucher.id)}">Convertir en factura</button><br>` : `${escapeHtml(voucher.status || "")}${voucher.status ? "<br>" : ""}`}${voucher.fxRate ? `<span class="muted">TC ${escapeHtml(String(voucher.fxRate).replace(".", ","))}</span><br>` : ""}<button class="link-button" type="button" data-edit-voucher="${escapeHtml(voucher.id)}">Corregir datos</button>${driveLinksHtml(voucher, "Foto")}</td>
+      <td>${voucher.type === "Remito" ? `${voucher.status === "Facturado parcial" ? `<span class="muted">Facturado en parte (${escapeHtml(partialInvoiceNumbers(voucher))})</span><br>` : ""}<button class="link-button" type="button" data-convert-voucher="${escapeHtml(voucher.id)}">${voucher.status === "Facturado parcial" ? "Cargar factura del resto" : "Convertir en factura"}</button><br>` : `${escapeHtml(voucher.status || "")}${voucher.status ? "<br>" : ""}`}${voucher.fxRate ? `<span class="muted">TC ${escapeHtml(String(voucher.fxRate).replace(".", ","))}</span><br>` : ""}<button class="link-button" type="button" data-edit-voucher="${escapeHtml(voucher.id)}">Corregir datos</button>${driveLinksHtml(voucher, "Foto")}</td>
     </tr>`).join("") : `<tr><td colspan="9" class="muted">Todavía no hay comprobantes cargados con el formulario nuevo.</td></tr>`;
   body.querySelectorAll("[data-convert-voucher]").forEach((button) => button.addEventListener("click", () => openVoucherConversion(button.dataset.convertVoucher)));
   body.querySelectorAll("[data-edit-voucher]").forEach((button) => button.addEventListener("click", () => openVoucherEdit(button.dataset.editVoucher)));
@@ -1817,53 +1843,198 @@ function ensureVouchersPanel() {
   anchor.before(panel);
 }
 
+
+// ===== Comprobantes cargados en administración, pendientes de ingresar al depósito =====
+// Administración lee la factura o nota de crédito (con el lector de PDF) y la publica con sus renglones en la
+// pestaña ComprobantesAdmin de la planilla. Acá se listan hasta que se ingresan (o se vinculan a un remito) o se descartan.
+function adminVoucherPending(item) {
+  return !["ingresado", "descartado"].includes(normalizeName(item?.status));
+}
+
+function adminVoucherPayload(item) {
+  return {
+    v: 1,
+    voucherType: item.voucherType || item.type || "Factura A",
+    number: item.number, date: item.date, dueDate: item.dueDate, supplier: item.supplier,
+    currency: item.currency, fxRate: item.fxRate, perceptionVat: item.perceptionVat, perceptionIibb: item.perceptionIibb, otherCharges: item.otherCharges,
+    lines: (item.lines || []).map((line) => ({ ...line, unitCost: line.unitCost ?? line.unitPrice }))
+  };
+}
+
+function markAdminVoucherTaken(adminVoucherId, fieldVoucherId) {
+  const item = (data.adminVouchers || []).find((entry) => entry.id === adminVoucherId);
+  if (!item) return;
+  Object.assign(item, { status: "Ingresado", fieldVoucherId, takenAt: new Date().toISOString() });
+  queueSyncVoucher(item, "update", "adminVouchers");
+}
+
+function dismissAdminVoucher(adminVoucherId) {
+  const item = (data.adminVouchers || []).find((entry) => entry.id === adminVoucherId);
+  if (!item || !window.confirm(`¿Descartar ${item.voucherType || "el comprobante"} ${item.number} de ${item.supplier}?\n\nNo se ingresa al depósito y deja de aparecer en la lista.`)) return;
+  Object.assign(item, { status: "Descartado", takenAt: new Date().toISOString() });
+  queueSyncVoucher(item, "update", "adminVouchers");
+  saveData();
+  renderAll();
+  showToast("Comprobante descartado");
+}
+
+// Remitos del mismo proveedor que todavía esperan factura (para vincular la factura de administración).
+function pendingRemitosForSupplier(supplier) {
+  const key = normalizeName(supplier).split(" ")[0];
+  return (data.vouchers || []).filter((voucher) => voucher.type === "Remito" && voucher.status !== "Facturado" && (!key || normalizeName(voucher.supplier).includes(key)));
+}
+
+function renderAdminVouchers() {
+  const toolbar = document.querySelector("#stock .deposit-toolbar");
+  if (!toolbar) return;
+  let panel = document.querySelector("#adminVouchersPanel");
+  const pending = (data.adminVouchers || []).filter(adminVoucherPending).sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+  if (!pending.length) { panel?.remove(); return; }
+  if (!panel) {
+    panel = document.createElement("section");
+    panel.id = "adminVouchersPanel";
+    panel.className = "panel admin-vouchers-panel";
+    toolbar.before(panel);
+  }
+  const money = (item, value) => `${item.currency === "ARS" ? "$" : "US$"} ${parseDecimal(value).toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  panel.innerHTML = `<div class="panel-header"><h2>Pendientes de ingresar al depósito <span class="deposit-tab-count">${pending.length}</span></h2><span class="panel-note">Facturas y notas de crédito cargadas en administración. Si la mercadería ya entró con un remito, vinculá la factura con ese remito.</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Comprobante</th><th>Proveedor</th><th>Productos</th><th>Total</th><th>Acciones</th></tr></thead><tbody>
+    ${pending.map((item) => {
+      const credit = isCreditNoteType(item.voucherType);
+      const remitos = credit ? [] : pendingRemitosForSupplier(item.supplier);
+      return `<tr>
+        <td>${escapeHtml(formatDateValue(item.date))}</td>
+        <td>${escapeHtml(item.voucherType || "")} ${escapeHtml(item.number || "")}</td>
+        <td>${escapeHtml(item.supplier || "")}</td>
+        <td>${escapeHtml((item.lines || []).map((line) => `${line.name} ${String(line.quantity ?? "").replace(".", ",")} ${line.unit || ""}`).join(", "))}</td>
+        <td class="nowrap">${money(item, item.total)}</td>
+        <td><button class="link-button primary" type="button" data-admin-take="${escapeHtml(item.id)}">${credit ? "Registrar devolución" : "Ingresar al depósito"}</button>
+          ${remitos.length ? `<br><label class="admin-remito-link">Es la factura del remito <select data-admin-remito="${escapeHtml(item.id)}"><option value="">Elegir…</option>${remitos.map((remito) => `<option value="${escapeHtml(remito.id)}">${escapeHtml(remito.number)} · ${escapeHtml(formatDateValue(remito.date))} · ${escapeHtml((remito.lines || []).map((line) => line.name).join(", "))}</option>`).join("")}</select></label>` : ""}
+          <br><button class="link-button danger" type="button" data-admin-dismiss="${escapeHtml(item.id)}">Descartar</button></td>
+      </tr>`;
+    }).join("")}
+    </tbody></table></div>`;
+  panel.querySelectorAll("[data-admin-take]").forEach((button) => button.addEventListener("click", () => {
+    const item = data.adminVouchers.find((entry) => entry.id === button.dataset.adminTake);
+    if (item) fillDepositFormFromAdminPayload(adminVoucherPayload(item), item.id);
+  }));
+  panel.querySelectorAll("[data-admin-remito]").forEach((select) => select.addEventListener("change", () => {
+    if (!select.value) return;
+    const item = data.adminVouchers.find((entry) => entry.id === select.dataset.adminRemito);
+    setDepositTab("comprobantes");
+    if (item) openVoucherConversion(select.value, item);
+    select.value = "";
+  }));
+  panel.querySelectorAll("[data-admin-dismiss]").forEach((button) => button.addEventListener("click", () => dismissAdminVoucher(button.dataset.adminDismiss)));
+}
+
 // Remito → factura: cambia número, precios e IVA del comprobante y de los ingresos al depósito que generó.
-function openVoucherConversion(voucherId) {
+// Si la factura cubre solo algunos renglones del remito, esos renglones pasan a un comprobante nuevo (la factura)
+// y el remito queda con el resto, pendiente de factura.
+function voucherLineTotals(lines) {
+  const round = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+  const byRate = new Map();
+  let net = 0;
+  lines.forEach((item) => {
+    const lineNet = round(parseDecimal(item.quantity) * parseDecimal(item.unitPrice));
+    net += lineNet;
+    const rate = parseDecimal(item.vatRate);
+    byRate.set(rate, (byRate.get(rate) || 0) + lineNet);
+  });
+  const vat = [...byRate.entries()].reduce((sum, [rate, rateNet]) => sum + round(rateNet * rate / 100), 0);
+  return { net: round(net), vat: round(vat) };
+}
+
+// Facturas ya cargadas por parte de un remito (comprobantes con remito = número del remito).
+function partialInvoiceNumbers(remito) {
+  const key = normalizeName(remito.number);
+  return (data.vouchers || []).filter((item) => item.id !== remito.id && item.remitoNumber && normalizeName(item.remitoNumber) === key && normalizeName(item.supplier) === normalizeName(remito.supplier)).map((item) => item.number).join(", ");
+}
+
+// Con adminVoucher (factura cargada en administración), el formulario viene completo: número, fecha, precios,
+// y tildados solo los renglones del remito que están en la factura. Al guardar queda marcada como ingresada.
+function openVoucherConversion(voucherId, adminVoucher = null) {
   const voucher = (data.vouchers || []).find((item) => item.id === voucherId);
   const box = document.querySelector("#voucherConversion");
   if (!voucher || !box) return;
+  const several = (voucher.lines || []).length > 1;
+  const adminLines = (adminVoucher?.lines || []).map((line) => ({ ...line, product: productForInvoiceLine(line) }));
+  const adminLineFor = (item) => adminLines.find((line) => (line.product && (line.product.id === item.productId || normalizeName(line.product.name) === normalizeName(item.name))) || normalizeName(line.name) === normalizeName(item.name));
+  const priceText = (value) => String(value ?? "").replace(".", ",");
   box.innerHTML = `<h2>Convertir remito ${escapeHtml(voucher.number)} en factura</h2>
+    ${adminVoucher ? `<p class="admin-import-note">Datos de ${escapeHtml(adminVoucher.voucherType || "la factura")} ${escapeHtml(adminVoucher.number)} cargada en administración. Revisá precios y renglones.</p>` : ""}
+    ${several ? `<p class="muted">Destildá los renglones que no están en esta factura: quedan en el remito, pendientes de factura.</p>` : ""}
     <form id="voucherConversionForm" class="form-grid">
-      <label>Comprobante <select name="type">${VOUCHER_TYPES.filter((type) => type !== "Remito").map((type) => `<option>${type}</option>`).join("")}</select></label>
-      <label>Nro. de factura <input name="number" required /></label>
-      <label>Fecha de factura <input name="date" type="date" required value="${escapeHtml(todayValue())}" /></label>
-      <label>Vencimiento <input name="dueDate" type="date" value="${escapeHtml(voucher.dueDate || "")}" /></label>
-      <label>Moneda <select name="currency"><option value="USD"${voucher.currency !== "ARS" ? " selected" : ""}>US$</option><option value="ARS"${voucher.currency === "ARS" ? " selected" : ""}>Pesos</option></select></label>
-      <label>TC de la factura <input name="fxRate" inputmode="decimal" value="${escapeHtml(voucher.fxRate || "")}" /></label>
-      ${(voucher.lines || []).map((item, index) => `<div class="deposit-product-line"><label>Producto <input value="${escapeHtml(item.name)}" readonly /></label><label>Cantidad <input value="${escapeHtml(item.quantity)}" readonly /></label><label>Precio unitario neto <input name="price-${index}" inputmode="decimal" value="${escapeHtml(item.unitPrice)}" required /></label><label>IVA <select name="vat-${index}">${["10.5", "21", "27", "0"].map((rate) => `<option value="${rate}"${String(item.vatRate) === rate ? " selected" : ""}>${rate === "0" ? "Exento" : `${rate.replace(".", ",")} %`}</option>`).join("")}</select></label></div>`).join("")}
-      <label>Percepción IVA <input name="perceptionVat" inputmode="decimal" value="0" /></label>
-      <label>Percepción IIBB <input name="perceptionIibb" inputmode="decimal" value="0" /></label>
-      <label>Otros cargos <input name="otherCharges" inputmode="decimal" value="0" /></label>
+      <label>Comprobante <select name="type">${VOUCHER_TYPES.filter((type) => type !== "Remito" && !isCreditNoteType(type)).map((type) => `<option${adminVoucher?.voucherType === type ? " selected" : ""}>${type}</option>`).join("")}</select></label>
+      <label>Nro. de factura <input name="number" required value="${escapeHtml(adminVoucher?.number || "")}" /></label>
+      <label>Fecha de factura <input name="date" type="date" required value="${escapeHtml(adminVoucher?.date || todayValue())}" /></label>
+      <label>Vencimiento <input name="dueDate" type="date" value="${escapeHtml(adminVoucher?.dueDate || voucher.dueDate || "")}" /></label>
+      <label>Moneda <select name="currency"><option value="USD"${(adminVoucher?.currency || voucher.currency) !== "ARS" ? " selected" : ""}>US$</option><option value="ARS"${(adminVoucher?.currency || voucher.currency) === "ARS" ? " selected" : ""}>Pesos</option></select></label>
+      <label>TC de la factura <input name="fxRate" inputmode="decimal" value="${escapeHtml(priceText(adminVoucher?.fxRate || voucher.fxRate || ""))}" /></label>
+      <div class="conversion-lines">
+        ${(voucher.lines || []).map((item, index) => { const fromAdmin = adminVoucher ? adminLineFor(item) : null; const included = !adminVoucher || Boolean(fromAdmin); return `<div class="conversion-line${included ? "" : " excluded"}">
+          <label class="conversion-include"><input type="checkbox" name="include-${index}"${included ? " checked" : ""} /> En la factura</label>
+          <label>Producto <input value="${escapeHtml(item.name)}" readonly /></label>
+          <label>Cantidad <input value="${escapeHtml(String(item.quantity ?? "").replace(".", ","))} ${escapeHtml(item.unit || "")}" readonly /></label>
+          <label>Precio unitario neto <input name="price-${index}" inputmode="decimal" value="${escapeHtml(priceText(fromAdmin ? (fromAdmin.unitCost ?? fromAdmin.unitPrice) : item.unitPrice))}" required /></label>
+          <label>IVA <select name="vat-${index}">${["10.5", "21", "27", "0"].map((rate) => `<option value="${rate}"${String(fromAdmin ? fromAdmin.vatRate : item.vatRate) === rate ? " selected" : ""}>${rate === "0" ? "Exento" : `${rate.replace(".", ",")} %`}</option>`).join("")}</select></label>
+        </div>`; }).join("")}
+      </div>
+      <label>Percepción IVA <input name="perceptionVat" inputmode="decimal" value="${escapeHtml(priceText(adminVoucher?.perceptionVat || 0))}" /></label>
+      <label>Percepción IIBB <input name="perceptionIibb" inputmode="decimal" value="${escapeHtml(priceText(adminVoucher?.perceptionIibb || 0))}" /></label>
+      <label>Otros cargos <input name="otherCharges" inputmode="decimal" value="${escapeHtml(priceText(adminVoucher?.otherCharges || 0))}" /></label>
       <div class="form-actions"><button type="submit">Guardar factura</button><button class="link-button" type="button" id="cancelVoucherConversion">Cancelar</button></div>
     </form>`;
   box.classList.remove("hidden-panel");
   box.scrollIntoView({ behavior: "smooth", block: "start" });
+  const conversionForm = box.querySelector("#voucherConversionForm");
+  conversionForm.querySelectorAll(".conversion-include input").forEach((check) => check.addEventListener("change", () => {
+    check.closest(".conversion-line").classList.toggle("excluded", !check.checked);
+  }));
   box.querySelector("#cancelVoucherConversion").addEventListener("click", () => box.classList.add("hidden-panel"));
-  box.querySelector("#voucherConversionForm").addEventListener("submit", (event) => {
+  conversionForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    const values = formData(event.currentTarget);
+    const formEl = event.currentTarget;
+    const values = formData(formEl);
     const currency = values.currency === "ARS" ? "ARS" : "USD";
     const fxRate = parseDecimal(values.fxRate);
     if (currency === "ARS" && !(fxRate > 0)) { showToast("Indicá el tipo de cambio"); return; }
     const toUsd = (value) => currency === "ARS" ? parseDecimal(value) / fxRate : parseDecimal(value);
-    const lines = voucher.lines.map((item, index) => ({ ...item, unitPrice: parseDecimal(values[`price-${index}`]), vatRate: parseDecimal(values[`vat-${index}`]) }));
+    const priced = voucher.lines.map((item, index) => ({ item: { ...item, unitPrice: parseDecimal(values[`price-${index}`]), vatRate: parseDecimal(values[`vat-${index}`]) }, included: Boolean(formEl.elements[`include-${index}`]?.checked) }));
+    const invoiced = priced.filter((row) => row.included).map((row) => row.item);
+    const remaining = voucher.lines.filter((_, index) => !priced[index].included);
+    if (!invoiced.length) { showToast("Tildá al menos un renglón que esté en la factura"); return; }
     const round = (value) => Math.round(value * 100) / 100;
-    const net = round(lines.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0));
-    const vat = round(lines.reduce((sum, item) => sum + item.quantity * item.unitPrice * item.vatRate / 100, 0));
+    const { net, vat } = voucherLineTotals(invoiced);
     const perceptionVat = parseDecimal(values.perceptionVat);
     const perceptionIibb = parseDecimal(values.perceptionIibb);
     const otherCharges = parseDecimal(values.otherCharges);
     const remitoNumber = voucher.number;
-    Object.assign(voucher, { type: values.type, number: String(values.number).trim(), date: values.date, dueDate: values.dueDate || voucher.dueDate || "", currency, fxRate: fxRate > 0 ? fxRate : "", lines, net, vat, perceptionVat, perceptionIibb, otherCharges, total: round(net + vat + perceptionVat + perceptionIibb + otherCharges), status: "Facturado", remitoNumber });
-    // Los ingresos al depósito del remito pasan a tener el número y el precio de la factura.
+    const invoiceFields = { type: values.type, number: String(values.number).trim(), date: values.date, dueDate: values.dueDate || voucher.dueDate || "", currency, fxRate: fxRate > 0 ? fxRate : "", lines: invoiced, net, vat, perceptionVat, perceptionIibb, otherCharges, total: round(net + vat + perceptionVat + perceptionIibb + otherCharges), status: "Facturado", remitoNumber };
+    const partial = remaining.length > 0;
+    let invoice = voucher;
+    if (partial) {
+      // La factura es un comprobante nuevo; el remito se queda con los renglones que faltan facturar.
+      invoice = parseVoucherRecord({ ...voucher, id: uid("cmp"), ...invoiceFields, notes: `Factura parcial del remito ${remitoNumber}` });
+      delete invoice._syncStatus; delete invoice._syncId; delete invoice._syncAction; delete invoice._remoteUpdatedAt;
+      const rest = voucherLineTotals(remaining);
+      Object.assign(voucher, { lines: remaining, net: rest.net, vat: rest.vat, perceptionVat: 0, perceptionIibb: 0, otherCharges: 0, total: round(rest.net + rest.vat), status: "Facturado parcial", notes: [voucher.notes, `Facturado en ${invoice.number}: ${invoiced.map((item) => item.name).join(", ")}`].filter(Boolean).join(" · ") });
+      data.vouchers.push(invoice);
+    } else {
+      Object.assign(voucher, invoiceFields);
+    }
+    // Los ingresos al depósito de los renglones facturados pasan a tener el número y el precio de la factura.
+    const sameLine = (item, product) => item.productId === product.id || (!item.productId && normalizeName(item.name) === normalizeName(product.name));
     data.products.forEach((product) => {
+      const line = invoiced.find((item) => sameLine(item, product)) || invoiced.find((item) => normalizeName(item.name) === normalizeName(product.name) && !remaining.some((rest) => sameLine(rest, product)));
+      if (!line) return;
       const entries = receiptEntriesForProduct(product);
       let touched = false;
       entries.forEach((entry) => {
         if (entry.voucherId !== voucher.id) return;
-        const line = lines.find((item) => item.productId === product.id) || lines.find((item) => normalizeName(item.name) === normalizeName(product.name));
-        entry.number = voucher.number;
-        if (line) entry.unitCost = toUsd(line.unitPrice);
+        entry.number = invoice.number;
+        entry.voucherId = invoice.id;
+        entry.unitCost = toUsd(line.unitPrice);
         touched = true;
       });
       if (!touched) return;
@@ -1871,11 +2042,15 @@ function openVoucherConversion(voucherId) {
       queueSync("products", product, "update");
       recalculateApplicationsForProduct(product);
     });
+    if (partial) queueSyncVoucher(invoice);
     queueSyncVoucher(voucher, "update");
+    if (adminVoucher) markAdminVoucherTaken(adminVoucher.id, invoice.id);
     saveData();
     box.classList.add("hidden-panel");
     renderAll();
-    showToast(`Remito ${remitoNumber} convertido en factura ${voucher.number}`);
+    showToast(partial
+      ? `Factura ${invoice.number} cargada; el remito ${remitoNumber} sigue pendiente por ${remaining.map((item) => item.name).join(", ")}`
+      : `Remito ${remitoNumber} convertido en factura ${voucher.number}`);
   });
 }
 
@@ -3137,7 +3312,7 @@ function renderLotDetail(lotId, targetSelector, polygon = null) {
           <span>Campaña ${cropInfo.campaign || lot.campaign || "-"}</span>
           <span>Antecesor: ${escapeHtml(cropInfo.moved ? cropInfo.previousCrop : (lot.previousCrop || "-"))}</span>
           <span>Ambiente: ${lot.environment || "-"}</span>
-          <span>${lastClosure ? `Último cierre: ${lastClosure.campaign} ${escapeHtml(canonicalCropName(lastClosure.crop))}, ${numberOptional(closureYield(lastClosure))} kg/ha, ${escapeHtml(lastClosure.variety || "sin variedad")}, ${escapeHtml(lastClosure.enso || "sin ENSO")}, margen ${moneyOptional(closureGrossMargin(lastClosure))}` : "Sin cierre histórico cargado"}</span>
+          <span>${lastClosure ? `Último cierre: ${lastClosure.campaign} ${escapeHtml(canonicalCropName(lastClosure.crop))}, ${numberOptional(closureYield(lastClosure))} kg/ha, ${escapeHtml(lastClosure.variety || "sin variedad")}, ${escapeHtml(lastClosure.enso || "sin ENSO")}${contingencyText(lastClosure, { withNote: false }) ? `, ${escapeHtml(contingencyText(lastClosure, { withNote: false }))}` : ""}, margen ${moneyOptional(closureGrossMargin(lastClosure))}` : "Sin cierre histórico cargado"}</span>
         </div>
         ${lotOutline}
       </div>
@@ -3351,6 +3526,7 @@ function renderLotCropCosts(lot, campaign, lotCost) {
               <div><dt>Margen</dt><dd class="${row.margin === "" ? "" : (row.margin >= 0 ? "value-good" : "value-bad")}">${moneyOptional(row.margin)}</dd></div>
               <div><dt>Margen/ha</dt><dd class="${row.marginHa === "" ? "" : (row.marginHa >= 0 ? "value-good" : "value-bad")}">${row.marginHa === "" ? "-" : `${money(row.marginHa)}/ha`}</dd></div>
             </dl>
+            ${contingencyText(row.closure) ? `<p class="lot-crop-contingency">Contingencias: ${escapeHtml(contingencyText(row.closure))}</p>` : ""}
             ${parts.length ? `<div class="lot-cost-bar">${parts.map((part) => `<span title="${part.label} ${money(part.amount)}" style="width:${((part.amount / row.total) * 100).toFixed(2)}%; background:${part.color}"></span>`).join("")}</div>` : ""}
             ${parts.length ? `<p class="lot-crop-parts">${parts.map((part) => `<span><i style="background:${part.color}"></i>${part.label} ${money(part.amount)}</span>`).join("")}</p>` : ""}
           </article>`;
@@ -5124,6 +5300,7 @@ function openClosureFormForNew() {
   closureReturnView = "";
   resetForm(form);
   applyClosureDefaults(form, true);
+  ensureMainClosureContingencyFields();
   form.querySelector('button[type="submit"]').textContent = "Guardar cierre";
   band.classList.remove("hidden-panel");
   band.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -5137,12 +5314,14 @@ function cancelClosureForm() {
   if (form) {
     resetForm(form);
     applyClosureDefaults(form, true);
+    ensureMainClosureContingencyFields();
   }
   document.querySelector("#closureFormBand")?.classList.add("hidden-panel");
 }
 
 function openProductFormForNew() {
   document.querySelector("#adminImportNote")?.remove();
+  pendingAdminVoucherId = "";
   const form = document.querySelector("#productForm");
   const band = document.querySelector("#productFormBand");
   if (!form || !band) return;
@@ -5247,8 +5426,15 @@ async function openDepositFromAdminImport() {
     }
   }
   try { history.replaceState(null, "", window.location.pathname + window.location.search); } catch { /* opcional */ }
+  return fillDepositFormFromAdminPayload(payload);
+}
+
+// Completa «Nuevo ingreso» con un comprobante leído en administración (por la dirección o desde la planilla).
+// Con adminVoucherId, al guardar el ingreso ese comprobante queda marcado como ingresado.
+function fillDepositFormFromAdminPayload(payload, adminVoucherId = "") {
   switchView("stock");
   openProductFormForNew();
+  pendingAdminVoucherId = adminVoucherId;
   const form = document.querySelector("#productForm");
   if (!form) return false;
   const set = (name, value) => { if (form.elements[name] && value !== undefined && value !== null && value !== "") form.elements[name].value = value; };
@@ -5304,7 +5490,8 @@ async function openDepositFromAdminImport() {
     form.before(note);
   }
   const pending = matches.filter((match) => !match.product).length;
-  note.textContent = `Datos leídos de la factura por la app de administración. ${matches.length && !pending ? "Todos los productos se reconocieron como productos que ya tenés." : pending ? `${pending === 1 ? "Un producto no se reconoció" : `${pending} productos no se reconocieron`}: elegilo de la lista si ya lo tenés (la app lo recuerda para la próxima) o dejalo como producto nuevo.` : ""} Revisá y tocá «Guardar ingreso».`;
+  const credit = isCreditNoteType(form.elements.voucherType?.value);
+  note.textContent = `${credit ? "Nota de crédito cargada en administración: al guardarla, los productos devueltos salen del depósito." : "Datos leídos de la factura por la app de administración."} ${matches.length && !pending ? "Todos los productos se reconocieron como productos que ya tenés." : pending ? `${pending === 1 ? "Un producto no se reconoció" : `${pending} productos no se reconocieron`}: elegilo de la lista si ya lo tenés (la app lo recuerda para la próxima) o dejalo como producto nuevo.` : ""} Revisá y tocá «Guardar ingreso».`;
   form.querySelector('button[type="submit"]')?.focus();
   return true;
 }
@@ -6468,6 +6655,7 @@ function renderCampaignDetail() {
       <td>${record.crop || "-"}</td>
       <td>${record.variety || "-"}</td>
       <td>${record.enso || "-"}</td>
+      <td>${historyContingencyBadge(record) || "-"}</td>
       <td>${numberOptional(record.hectares, 2)}</td>
       <td>${numberOptional(record.kgHarvested)}</td>
       <td>${numberOptional(closureYield(record))}</td>
@@ -6477,7 +6665,7 @@ function renderCampaignDetail() {
         <button class="link-button danger" data-delete-campaign-closure="${record.id}" type="button">Eliminar</button>
       </td>
     </tr>
-  `).join("") || `<tr><td colspan="8">Todavía no hay datos cargados para esta campaña.</td></tr>`;
+  `).join("") || `<tr><td colspan="9">Todavía no hay datos cargados para esta campaña.</td></tr>`;
 
   container.innerHTML = `
     <div class="campaign-detail-layout">
@@ -6495,6 +6683,7 @@ function renderCampaignDetail() {
                 <th>Cultivo</th>
                 <th>Var./Híb.</th>
                 <th>ENSO</th>
+                <th>Contingencias</th>
                 <th>Ha</th>
                 <th>Kg cosechados</th>
                 <th>Rinde kg/ha</th>
@@ -6525,6 +6714,7 @@ function renderCampaignDetail() {
         <label>Precio por tonelada <input name="priceTon" type="number" min="0" step="0.01" value="${priceTon || ""}" /></label>
         <label>Otros costos <input name="otherCosts" type="number" min="0" step="0.01" value="${otherCosts || 0}" /></label>
         <label>Costos aplicación <input name="applicationCosts" type="number" min="0" step="0.01" value="${applicationCosts}" placeholder="Automático o manual" /></label>
+        ${contingencyFieldsHtml(editing)}
         <div class="form-actions">
           <button type="submit">${editing ? "Guardar cambios" : "Agregar a campaña"}</button>
           ${editing ? `<button class="link-button" id="cancelCampaignEdit" type="button">Cancelar</button>` : ""}
@@ -6572,6 +6762,7 @@ function saveCampaignDetailRecord(event) {
     crop: selectedCrop,
     variety: values.variety,
     enso: values.enso,
+    ...readContingencyFields(event.currentTarget),
     hectares,
     kgHarvested,
     priceTon,
@@ -6630,6 +6821,7 @@ function editClosureInMainForm(id, returnView = "ficha-campana") {
   form.elements.kgHarvested.value = record.kgHarvested || "";
   form.elements.priceTon.value = record.priceTon || "";
   form.elements.otherCosts.value = record.otherCosts || 0;
+  ensureMainClosureContingencyFields(record);
   form.querySelector('button[type="submit"]').textContent = "Actualizar cierre";
   switchView("cierre");
   document.querySelector("#closureFormBand")?.classList.remove("hidden-panel");
@@ -6862,7 +7054,7 @@ function renderHistoryByLot(container) {
       const avg = averages.get(crop) || 0;
       const cls = avg && kgHa ? (kgHa >= avg * 1.05 ? "yield-above" : kgHa <= avg * 0.95 ? "yield-below" : "yield-even") : "";
       const margin = margins.get(closure.id);
-      return `<div class="hist-crop ${cropClass(crop)}"><b>${escapeHtml(crop)}</b> <span class="yield-value ${cls}">${number(kgHa, 0)}</span>${margin ? `<small class="${margin.marginHa >= 0 ? "value-good" : "value-bad"}">MB ${money(margin.marginHa)}/ha</small>` : ""}</div>`;
+      return `<div class="hist-crop ${cropClass(crop)}"><b>${escapeHtml(crop)}</b> <span class="yield-value ${cls}">${number(kgHa, 0)}</span>${margin ? `<small class="${margin.marginHa >= 0 ? "value-good" : "value-bad"}">MB ${money(margin.marginHa)}/ha</small>` : ""}${contingencyText(closure) ? `<small class="contingency-mark" title="${escapeHtml(contingencyText(closure))}">⚠ ${escapeHtml(closureContingencyList(closure).join(", ") || "Contingencia")}</small>` : ""}</div>`;
     }).join("");
   };
   container.innerHTML = `
@@ -6870,7 +7062,7 @@ function renderHistoryByLot(container) {
       <label class="inline-select">Campo
         <select id="historyFarmFilter"><option value="">Todos</option>${farms.map((farm) => `<option value="${escapeHtml(farm)}">${escapeHtml(farm)}</option>`).join("")}</select>
       </label>
-      <span class="panel-note">Rinde en kg/ha. <span class="legend-above">Verde</span>: 5 % o más sobre el promedio histórico del cultivo; <span class="legend-below">rojo</span>: 5 % o más debajo. MB = margen bruto (solo si el cierre tiene precio y costos). En gris, cultivos sin cosecha.</span>
+      <span class="panel-note">Rinde en kg/ha. <span class="legend-above">Verde</span>: 5 % o más sobre el promedio histórico del cultivo; <span class="legend-below">rojo</span>: 5 % o más debajo. MB = margen bruto (solo si el cierre tiene precio y costos). ⚠ = contingencias del año. En gris, cultivos sin cosecha.</span>
     </div>
     <div class="table-wrap history-matrix-wrap">
       <table class="history-matrix">
@@ -7019,7 +7211,7 @@ function renderHistoryByCampaign(container) {
       <div class="panel-header"><h2>Lotes · ${escapeHtml(campaign)}</h2></div>
       <div class="table-wrap">
         <table class="compact-table">
-          <thead><tr><th>Lote</th><th>Cultivo</th><th>Var./Híb.</th><th>ENSO</th><th>Ha</th><th>Rinde kg/ha</th><th>Precio u$s/tn</th><th>Ingreso</th><th>Costos</th><th>Margen</th><th>MB u$s/ha</th><th>Estado</th></tr></thead>
+          <thead><tr><th>Lote</th><th>Cultivo</th><th>Var./Híb.</th><th>ENSO</th><th>Contingencias</th><th>Ha</th><th>Rinde kg/ha</th><th>Precio u$s/tn</th><th>Ingreso</th><th>Costos</th><th>Margen</th><th>MB u$s/ha</th><th>Estado</th></tr></thead>
           <tbody>${sorted.map((row) => {
             const closure = row.closures[0];
             const kgHa = closureHarvested(closure) && row.hectares ? parseDecimal(closure.kgHarvested) / row.hectares : 0;
@@ -7029,6 +7221,7 @@ function renderHistoryByCampaign(container) {
               <td><span class="hist-crop ${cropClass(historyCropKey(closure.crop))}"><b>${escapeHtml(historyCropKey(closure.crop))}</b></span></td>
               <td>${escapeHtml(closure.variety || "-")}</td>
               <td>${escapeHtml(normalizeEnso(closure.enso) || "-")}</td>
+              <td>${historyContingencyBadge(closure) || "-"}</td>
               <td>${number(row.hectares, 1)}</td>
               <td>${kgHa ? number(kgHa, 0) : "-"}</td>
               <td>${price > 0 ? number(price, 0) : "-"}</td>
@@ -7038,7 +7231,7 @@ function renderHistoryByCampaign(container) {
               <td class="nowrap ${row.complete ? (row.marginHa >= 0 ? "value-good" : "value-bad") : ""}">${row.complete ? money(row.marginHa) : "-"}</td>
               <td>${row.complete ? '<span class="badge done">Completo</span>' : `<span class="badge warn">${escapeHtml(row.status)}</span>`}</td>
             </tr>`;
-          }).join("") || `<tr><td colspan="12">No hay cierres en esta campaña.</td></tr>`}</tbody>
+          }).join("") || `<tr><td colspan="13">No hay cierres en esta campaña.</td></tr>`}</tbody>
         </table>
       </div>
     </section>`;
@@ -7222,7 +7415,7 @@ function renderHistoryLotDetail(records = historicalYieldRecords()) {
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Campaña</th><th>Cultivo</th><th>Var./Híb.</th><th>ENSO</th><th>Ha</th><th>Kg cosechados</th><th>Rinde kg/ha</th></tr></thead>
+        <thead><tr><th>Campaña</th><th>Cultivo</th><th>Var./Híb.</th><th>ENSO</th><th>Contingencias</th><th>Ha</th><th>Kg cosechados</th><th>Rinde kg/ha</th></tr></thead>
         <tbody>
           ${visibleLotRecords.map((record) => `
             <tr>
@@ -7230,11 +7423,12 @@ function renderHistoryLotDetail(records = historicalYieldRecords()) {
               <td>${record.crop}</td>
               <td>${record.variety || "-"}</td>
               <td>${record.enso || "-"}</td>
+              <td>${historyContingencyBadge(record) || "-"}</td>
               <td>${numberOptional(record.hectares, 2)}</td>
               <td>${numberOptional(record.kgHarvested)}</td>
               <td>${renderYieldCell(record, cropAverages)}</td>
             </tr>
-          `).join("") || `<tr><td colspan="7">No hay registros con esos filtros.</td></tr>`}
+          `).join("") || `<tr><td colspan="8">No hay registros con esos filtros.</td></tr>`}
         </tbody>
       </table>
     </div>
@@ -7252,19 +7446,88 @@ function applicationCostForLot(lotId, campaign = "", crop = "") {
   return maps.app.get(canonicalCropName(crop)) || 0;
 }
 
+// ===== Contingencias del año (cierre de campaña) =====
+// Se anotan por cultivo cerrado: tipos (para filtrar), una nota y la pérdida estimada en %.
+// Columnas de la hoja Campanas: contingencias, contingencias_nota, contingencias_perdida_pct (mismo nombre que el campo).
+const CONTINGENCY_TYPES = ["Sequía", "Exceso hídrico", "Granizo", "Helada", "Plagas", "Enfermedades", "Viento", "Otra"];
+
+function closureContingencyList(closure) {
+  return String(closure?.contingencias || "").split(/[,;]/).map((item) => item.trim()).filter(Boolean);
+}
+
+function closureContingencyLoss(closure) {
+  const value = closure?.contingencias_perdida_pct;
+  return value === undefined || value === null || value === "" ? "" : parseDecimal(value);
+}
+
+function contingencyText(closure, { withNote = true } = {}) {
+  const types = closureContingencyList(closure);
+  const loss = closureContingencyLoss(closure);
+  const note = String(closure?.contingencias_nota || "").trim();
+  const parts = [];
+  if (types.length) parts.push(types.join(", "));
+  if (loss !== "") parts.push(`pérdida est. ${number(loss, 0)} %`);
+  if (withNote && note) parts.push(note);
+  return parts.join(" · ");
+}
+
+function contingencyFieldsHtml(closure) {
+  const selected = new Set(closureContingencyList(closure).map(normalizeName));
+  const loss = closureContingencyLoss(closure);
+  return `<fieldset class="contingency-fields">
+      <legend>Contingencias del año</legend>
+      <div class="contingency-types">${CONTINGENCY_TYPES.map((type) => `<label><input type="checkbox" name="contingencyType" value="${escapeHtml(type)}"${selected.has(normalizeName(type)) ? " checked" : ""} /> ${escapeHtml(type)}</label>`).join("")}</div>
+      <label>Pérdida estimada (%) <input name="contingencyLossPct" type="text" inputmode="decimal" placeholder="Ej. 30" value="${loss === "" ? "" : escapeHtml(String(loss).replace(".", ","))}" /></label>
+      <label class="contingency-note">Detalle <input name="contingencyNote" placeholder="Ej. granizo 12/01, sin lluvias en floración" value="${escapeHtml(closure?.contingencias_nota || "")}" /></label>
+    </fieldset>`;
+}
+
+function readContingencyFields(form) {
+  const types = [...form.querySelectorAll('input[name="contingencyType"]:checked')].map((input) => input.value);
+  const lossText = String(form.elements.contingencyLossPct?.value || "").trim();
+  return {
+    contingencias: types.join(", "),
+    contingencias_nota: String(form.elements.contingencyNote?.value || "").trim(),
+    contingencias_perdida_pct: lossText === "" ? "" : Math.max(0, Math.min(100, parseDecimal(lossText)))
+  };
+}
+
+// El formulario principal de Cierre (index.html) recibe los campos una sola vez y se completan al editar.
+function ensureMainClosureContingencyFields(closure = null) {
+  const form = document.querySelector("#closureForm");
+  if (!form) return;
+  form.querySelector(".contingency-fields")?.remove();
+  const holder = document.createElement("div");
+  holder.innerHTML = contingencyFieldsHtml(closure);
+  form.querySelector(".form-actions")?.before(holder.firstElementChild);
+}
+
+function historyContingencyBadge(closure) {
+  const text = contingencyText(closure);
+  return text ? `<span class="contingency-badge" title="${escapeHtml(text)}">${escapeHtml(contingencyText(closure, { withNote: false }) || "Ver nota")}</span>` : "";
+}
+
 // ===== Rendimientos históricos: filtros por columna estilo Excel y fila de totales =====
 const CLOSURE_FILTER_COLUMNS = {
   lot: { label: "Lote", value: (closure) => String(findLot(closure)?.name || closure.lotName || closure.lote || closure.lotId || "Sin lote").trim() },
   campaign: { label: "Campaña", value: (closure) => String(closure.campaign || "").trim() },
   crop: { label: "Cultivo", value: (closure) => String(closure.crop || "").trim() },
-  enso: { label: "ENSO", value: (closure) => String(closure.enso || "").trim() }
+  enso: { label: "ENSO", value: (closure) => String(closure.enso || "").trim() },
+  contingency: { label: "Contingencias", value: (closure) => closureContingencyList(closure).join(", "), values: (closure) => closureContingencyList(closure) }
 };
+
+// Una columna con varios valores por cierre (contingencias) coincide si alguno está elegido.
+function closureFilterValues(config, closure) {
+  if (!config.values) return [config.value(closure)];
+  const list = config.values(closure);
+  return list.length ? list : [""];
+}
 // Columna -> Set con los valores que se muestran. Sin entrada = se muestran todos.
 const closureColumnFilters = {};
 
 function closureMatchesFilters(closure, exceptColumn = "") {
   return Object.entries(closureColumnFilters).every(([column, allowed]) =>
-    column === exceptColumn || !allowed || allowed.has(closureFilterKey(CLOSURE_FILTER_COLUMNS[column].value(closure))));
+    column === exceptColumn || !allowed || closureFilterValues(CLOSURE_FILTER_COLUMNS[column], closure).some((value) => allowed.has(closureFilterKey(value))));
 }
 
 // Como en Excel, el filtro no distingue mayúsculas ni acentos ("El Niño" y "EL NIÑO" son el mismo valor).
@@ -7286,6 +7549,7 @@ function renderClosures() {
         <td>${escapeHtml(closure.crop || "-")}</td>
         <td>${escapeHtml(closure.variety || "-")}</td>
         <td>${escapeHtml(closure.enso || "-")}</td>
+        <td class="contingency-cell">${historyContingencyBadge(closure) || "-"}${closure.contingencias_nota ? `<small>${escapeHtml(closure.contingencias_nota)}</small>` : ""}</td>
         <td>${numberOptional(closure.kgHarvested)}</td>
         <td>${numberOptional(closureYield(closure))}</td>
         <td>${moneyOptional(closure.income)}</td>
@@ -7293,7 +7557,7 @@ function renderClosures() {
         <td>${moneyOptional(closureMarginHa(closure))}</td>
       </tr>
     `)
-    .join("") || `<tr><td colspan="10">${data.closures.length ? "Ningún cierre coincide con los filtros." : "No hay cierres cargados."}</td></tr>`;
+    .join("") || `<tr><td colspan="11">${data.closures.length ? "Ningún cierre coincide con los filtros." : "No hay cierres cargados."}</td></tr>`;
 
   // Totales de lo que se ve. Rinde y margen/ha: promedio ponderado por hectárea (kg totales / ha totales).
   const harvested = rows.filter((closure) => parseDecimal(closure.kgHarvested) > 0 && parseDecimal(closure.hectares) > 0);
@@ -7307,7 +7571,7 @@ function renderClosures() {
   if (totals) {
     totals.innerHTML = rows.length ? `
       <tr class="totals-row">
-        <td colspan="5">Total (${rows.length} cierre${rows.length === 1 ? "" : "s"})</td>
+        <td colspan="6">Total (${rows.length} cierre${rows.length === 1 ? "" : "s"})</td>
         <td>${kg ? number(kg) : "-"}</td>
         <td title="Promedio ponderado por hectárea: kg totales / ha cosechadas">${harvestedHa ? `${number(kg / harvestedHa)} <small>prom.</small>` : "-"}</td>
         <td>${income ? money(income) : "-"}</td>
@@ -7338,13 +7602,12 @@ function openClosureFilterPopover(button) {
   if (alreadyOpen) return;
   // Como en Excel: la lista muestra los valores que quedan con los filtros de las otras columnas.
   const labels = new Map();
-  data.closures.filter((closure) => closureMatchesFilters(closure, column)).forEach((closure) => {
-    const label = config.value(closure);
+  data.closures.filter((closure) => closureMatchesFilters(closure, column)).forEach((closure) => closureFilterValues(config, closure).forEach((label) => {
     const key = closureFilterKey(label);
     const previous = labels.get(key);
     // Se muestra la forma escrita en minúsculas/mayúsculas normales antes que la toda en mayúsculas.
     if (previous === undefined || (previous === previous.toUpperCase() && label !== label.toUpperCase())) labels.set(key, label);
-  });
+  }));
   const values = [...labels.keys()].sort((a, b) => (column === "campaign" ? b.localeCompare(a) : a.localeCompare(b, "es")));
   const current = closureColumnFilters[column];
   const popover = document.createElement("div");
@@ -7768,6 +8031,7 @@ function renderAll() {
   renderProducts();
   ensureVouchersPanel();
   renderVouchers();
+  renderAdminVouchers();
   renderCosts();
   renderMap();
   renderRotation();
@@ -8176,6 +8440,8 @@ function bindForms() {
   document.querySelector("#closureForm").addEventListener("submit", (event) => {
     event.preventDefault();
     const values = formData(event.currentTarget);
+    delete values.contingencyType; delete values.contingencyNote; delete values.contingencyLossPct;
+    Object.assign(values, readContingencyFields(event.currentTarget));
     const crop = canonicalCropName(values.crop);
     const hectares = parseDecimal(values.hectares);
     const kgHarvested = parseDecimal(values.kgHarvested);
@@ -8223,6 +8489,7 @@ function bindForms() {
     event.currentTarget.querySelector('button[type="submit"]').textContent = "Guardar cierre";
     resetForm(event.currentTarget);
     applyClosureDefaults(event.currentTarget, true);
+    ensureMainClosureContingencyFields();
     renderAll();
     document.querySelector("#closureFormBand")?.classList.add("hidden-panel");
     if (returnView) {
@@ -8527,6 +8794,7 @@ applyLotDefaultVariety(document.querySelector("#orderForm"), true);
 applyLotDefaultCrop(document.querySelector("#monitorForm"), true);
 applyLotDefaultVariety(document.querySelector("#monitorForm"), true);
 applyClosureDefaults(document.querySelector("#closureForm"), true);
+ensureMainClosureContingencyFields();
 if (syncConfig.apiUrl && navigator.onLine !== false) {
   window.setTimeout(() => syncPending(), 400);
 }

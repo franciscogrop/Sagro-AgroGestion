@@ -3342,3 +3342,44 @@ td.nowrap { white-space: nowrap; }
 
 .admin-import-note { margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; background: #fff8e6; border: 1px solid #e8d29b; font-size: 0.92em; }
 .admin-import-warning { background: #fdecea; border-color: #f1b8b0; }
+
+/* Remito → factura: un renglón por fila, con tilde de "en la factura" */
+#voucherConversionForm .conversion-lines { grid-column: 1 / -1; display: grid; gap: 4px; }
+#voucherConversionForm .conversion-line {
+  display: grid;
+  grid-template-columns: 120px minmax(180px, 2fr) minmax(100px, 1fr) minmax(110px, 1fr) minmax(90px, .8fr);
+  gap: 8px;
+  align-items: end;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--soft);
+}
+#voucherConversionForm .conversion-include { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; align-self: center; }
+#voucherConversionForm .conversion-include input { width: auto; min-height: 0; }
+#voucherConversionForm .conversion-line.excluded { opacity: .5; }
+@media (max-width: 980px) {
+  #voucherConversionForm .conversion-line { grid-template-columns: 1fr 1fr; }
+  #voucherConversionForm .conversion-line > label:nth-child(2) { grid-column: 1 / -1; order: -1; }
+}
+
+/* Contingencias del año (cierre de campaña) */
+.contingency-fields { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.contingency-fields legend { padding: 0 6px; font-weight: 600; font-size: 13px; }
+.contingency-types { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.contingency-types label { display: inline-flex; flex-direction: row; align-items: center; gap: 5px; font-size: 13px; color: inherit; }
+.contingency-types input { width: auto; min-height: 0; }
+.contingency-fields .contingency-note { grid-column: span 2; }
+.contingency-badge { display: inline-block; padding: 2px 7px; border-radius: 10px; background: #fdf0d8; color: #7a4b00; font-size: 12px; line-height: 1.35; }
+.contingency-cell small { display: block; color: var(--muted, #667); font-size: 11px; max-width: 220px; }
+.contingency-mark { display: block; color: #9a5b00; }
+.lot-crop-contingency { margin: 4px 0; font-size: 12px; color: #7a4b00; }
+@media (max-width: 620px) {
+  .contingency-fields { grid-template-columns: 1fr; }
+  .contingency-fields .contingency-note { grid-column: auto; }
+}
+
+/* Comprobantes de administración pendientes de ingresar */
+.admin-vouchers-panel { border-left: 4px solid #d9a441; }
+.admin-vouchers-panel td { vertical-align: top; }
+.admin-remito-link { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; margin-top: 4px; }
+.admin-remito-link select { min-height: 28px; padding: 2px 6px; font-size: 12px; max-width: 260px; }
