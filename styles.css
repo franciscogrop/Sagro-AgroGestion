@@ -3383,3 +3383,5 @@ td.nowrap { white-space: nowrap; }
 .admin-vouchers-panel td { vertical-align: top; }
 .admin-remito-link { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; margin-top: 4px; }
 .admin-remito-link select { min-height: 28px; padding: 2px 6px; font-size: 12px; max-width: 260px; }
+.admin-applied-notices { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+.admin-applied-notices li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border-radius: 8px; background: #eef6ea; font-size: 14px; }

@@ -853,6 +853,7 @@ function mergeRemoteData(remote, missingTables = []) {
   normalizeCampaignRecords(data);
   data.products.forEach(recalculateApplicationsForProduct);
   syncLotsWithRotation();
+  autoApplyAdminInvoices();
   if (skipped.length) {
     const names = skipped.map(syncTableLabel).join(", ");
     window.setTimeout(() => showToast(`La planilla no devolvió: ${names}. No se borró nada de este celular; revisá las pestañas.`), 2000);
@@ -1314,10 +1315,17 @@ function depositLineValues(line) {
   };
 }
 
+// Un solo depósito: el mismo producto (nombre y unidad) es siempre el mismo renglón, esté donde esté.
+const DEFAULT_WAREHOUSE = "Depósito";
+
 function findDepositProductMatch(values, excludedId = "") {
   const target = productLogicalKey(values);
   const exact = data.products.find((product) => product.id !== excludedId && productLogicalKey(product) === target);
   if (exact) return exact;
+  if (values.unit) {
+    const sameStock = data.products.filter((product) => product.id !== excludedId && productStockKey(product) === productStockKey(values));
+    if (sameStock.length) return sameStock.find((product) => normalizeName(product.warehouse) === normalizeName(DEFAULT_WAREHOUSE)) || sameStock[0];
+  }
   // Sin depósito: si hay un solo producto con ese nombre y unidad, el ingreso va a ese (no se crea otro igual).
   if (!String(values.warehouse || "").trim()) {
     const sameStock = data.products.filter((product) => product.id !== excludedId && productStockKey(product) === productStockKey(values));
@@ -1400,7 +1408,9 @@ function initializeDepositFormLayout() {
   }
   form.elements.receiptNumber.required = true;
   form.elements.warehouse.setAttribute("list", "warehouseCatalogList");
-  form.elements.warehouse.placeholder = "Elegí o escribí depósito";
+  form.elements.warehouse.value = DEFAULT_WAREHOUSE;
+  // Hay un solo depósito: el campo queda oculto y siempre vale «Depósito».
+  form.elements.warehouse.closest("label")?.classList.add("hidden-panel");
   form.elements.receiptNumber.closest("label").firstChild.textContent = "Nro. de remito/factura ";
   if (!form.elements.receiptPhotoFile) {
     const photoLabel = document.createElement("label");
@@ -1641,6 +1651,7 @@ async function handleDepositProductSubmit(event) {
   event.stopImmediatePropagation();
   const form = event.currentTarget;
   const shared = formData(form);
+  if (!editingProductId) shared.warehouse = DEFAULT_WAREHOUSE;
   const lines = depositProductLines().map(depositLineValues).filter((line) => line.name);
   if (!lines.length) {
     showToast("Agregá al menos un producto");
@@ -1844,11 +1855,95 @@ function ensureVouchersPanel() {
 }
 
 
+
+// ===== Un solo depósito =====
+// Une los renglones del mismo producto (nombre y unidad) que estaban en distintos depósitos: queda uno solo, en
+// «Depósito», con todas sus compras. El stock y el costo promedio no cambian (ya se sumaban todos). Las aplicaciones
+// y los comprobantes pasan a apuntar al renglón que queda, y los demás se borran de la hoja Stock.
+function warehousesToUnify() {
+  const groups = new Map();
+  data.products.forEach((product) => {
+    const key = productStockKey(product);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(product);
+  });
+  return [...groups.values()].filter((group) => group.length > 1 || normalizeName(group[0].warehouse) !== normalizeName(DEFAULT_WAREHOUSE));
+}
+
+function unifyWarehouses() {
+  const groups = warehousesToUnify();
+  if (!groups.length) { showToast("Ya está todo en un solo depósito"); return; }
+  const merges = groups.filter((group) => group.length > 1);
+  if (!window.confirm(`Pasar todo a un solo depósito «${DEFAULT_WAREHOUSE}»?\n\n${merges.length} productos tienen renglones en varios depósitos y se unen en uno (${merges.slice(0, 6).map((group) => group[0].name).join(", ")}${merges.length > 6 ? "…" : ""}). El stock y los costos no cambian.\n\nHacelo con un solo celular o computadora y sincronizá antes.`)) return;
+  let removedCount = 0;
+  groups.forEach((group) => {
+    // Queda el renglón con más compras cargadas (o el primero).
+    const keep = group.slice().sort((a, b) => receiptEntriesForProduct(b).length - receiptEntriesForProduct(a).length)[0];
+    const others = group.filter((product) => product !== keep);
+    const totalBase = group.reduce((sum, product) => sum + baseStock(product), 0);
+    const totalReceipts = group.reduce((sum, product) => sum + receiptQuantityTotal(product), 0);
+    const unitCost = productDisplayUnitCost(keep);
+    keep.receiptNumbers = group.map(receiptText).filter(Boolean).join("\n");
+    delete keep.receiptNumber;
+    const initial = Math.round((totalBase - totalReceipts) * 10000) / 10000;
+    keep.initialStock = Math.abs(initial) < 0.0001 ? 0 : initial;
+    keep.quantity = Math.round(totalBase * 10000) / 10000;
+    keep.unitCost = unitCost;
+    keep.warehouse = DEFAULT_WAREHOUSE;
+    const minStocks = group.map((product) => parseDecimal(product.minStock)).filter((value) => value > 0);
+    if (minStocks.length) keep.minStock = minStocks.reduce((sum, value) => sum + value, 0);
+    keep.receiptPhoto = keep.receiptPhoto || others.map((product) => product.receiptPhoto).find(Boolean) || "";
+    keep.supplier = keep.supplier || others.map((product) => product.supplier).find(Boolean) || "";
+    const otherIds = new Set(others.map((product) => product.id));
+    if (otherIds.size) {
+      data.applications.forEach((application) => {
+        if (!otherIds.has(application.productId)) return;
+        // _match*: con qué datos el Apps Script encuentra la fila (el producto cambia de ID).
+        Object.assign(application, { _matchProductId: application.productId, _matchProductName: application.productName || "", _matchOrderId: application.orderId, productId: keep.id, productName: keep.name });
+        queueSync("applications", application, "update");
+      });
+      (data.vouchers || []).forEach((voucher) => {
+        if (!(voucher.lines || []).some((line) => otherIds.has(line.productId))) return;
+        voucher.lines = voucher.lines.map((line) => otherIds.has(line.productId) ? { ...line, productId: keep.id } : line);
+        queueSyncVoucher(voucher, "update");
+      });
+      others.forEach((product) => {
+        data.products = data.products.filter((item) => item.id !== product.id);
+        queueSync("products", product, "delete");
+        removedCount += 1;
+      });
+    }
+    queueSync("products", keep, "update");
+  });
+  averageCostVersion += 1;
+  data.products.forEach(recalculateApplicationsForProduct);
+  saveData();
+  renderAll();
+  showToast(`Listo: todo en «${DEFAULT_WAREHOUSE}». Se unieron ${removedCount} renglones repetidos.`, 7000);
+}
+
+function renderUnifyWarehousesButton() {
+  const toolbar = document.querySelector("#stock .deposit-toolbar");
+  if (!toolbar) return;
+  let button = document.querySelector("#unifyWarehousesButton");
+  const pending = warehousesToUnify().length;
+  if (!pending) { button?.remove(); return; }
+  if (!button) {
+    button = document.createElement("button");
+    button.id = "unifyWarehousesButton";
+    button.type = "button";
+    button.className = "link-button";
+    button.textContent = "Pasar todo a un solo depósito";
+    button.addEventListener("click", unifyWarehouses);
+    document.querySelector("#newDepositButton")?.before(button);
+  }
+}
+
 // ===== Comprobantes cargados en administración, pendientes de ingresar al depósito =====
 // Administración lee la factura o nota de crédito (con el lector de PDF) y la publica con sus renglones en la
 // pestaña ComprobantesAdmin de la planilla. Acá se listan hasta que se ingresan (o se vinculan a un remito) o se descartan.
 function adminVoucherPending(item) {
-  return !["ingresado", "descartado"].includes(normalizeName(item?.status));
+  return !["ingresado", "descartado", "aplicado"].includes(normalizeName(item?.status));
 }
 
 function adminVoucherPayload(item) {
@@ -1889,7 +1984,8 @@ function renderAdminVouchers() {
   if (!toolbar) return;
   let panel = document.querySelector("#adminVouchersPanel");
   const pending = (data.adminVouchers || []).filter(adminVoucherPending).sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
-  if (!pending.length) { panel?.remove(); return; }
+  const applied = (data.adminVouchers || []).filter((item) => normalizeName(item.status) === "aplicado");
+  if (!pending.length && !applied.length) { panel?.remove(); return; }
   if (!panel) {
     panel = document.createElement("section");
     panel.id = "adminVouchersPanel";
@@ -1897,7 +1993,12 @@ function renderAdminVouchers() {
     toolbar.before(panel);
   }
   const money = (item, value) => `${item.currency === "ARS" ? "$" : "US$"} ${parseDecimal(value).toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  panel.innerHTML = `<div class="panel-header"><h2>Pendientes de ingresar al depósito <span class="deposit-tab-count">${pending.length}</span></h2><span class="panel-note">Facturas y notas de crédito cargadas en administración. Si la mercadería ya entró con un remito, vinculá la factura con ese remito.</span></div>
+  const notices = applied.map((item) => {
+    const remitoNumber = (data.vouchers || []).find((voucher) => voucher.id === item.fieldVoucherId)?.remitoNumber || "";
+    return `<li><span>Administración cargó la ${escapeHtml(item.voucherType || "factura")} ${escapeHtml(item.number)} de ${escapeHtml(item.supplier || "")}${remitoNumber ? ` y se aplicó al remito ${escapeHtml(remitoNumber)}` : ""}: precios e IVA actualizados.</span> <button class="link-button" type="button" data-admin-ack="${escapeHtml(item.id)}">Entendido</button></li>`;
+  }).join("");
+  panel.innerHTML = `${notices ? `<ul class="admin-applied-notices">${notices}</ul>` : ""}
+    ${pending.length ? `<div class="panel-header"><h2>Pendientes de ingresar al depósito <span class="deposit-tab-count">${pending.length}</span></h2><span class="panel-note">Facturas y notas de crédito cargadas en administración. Si la mercadería ya entró con un remito, vinculá la factura con ese remito.</span></div>
     <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Comprobante</th><th>Proveedor</th><th>Productos</th><th>Total</th><th>Acciones</th></tr></thead><tbody>
     ${pending.map((item) => {
       const credit = isCreditNoteType(item.voucherType);
@@ -1913,7 +2014,8 @@ function renderAdminVouchers() {
           <br><button class="link-button danger" type="button" data-admin-dismiss="${escapeHtml(item.id)}">Descartar</button></td>
       </tr>`;
     }).join("")}
-    </tbody></table></div>`;
+    </tbody></table></div>` : ""}`;
+  panel.querySelectorAll("[data-admin-ack]").forEach((button) => button.addEventListener("click", () => acknowledgeAdminVoucher(button.dataset.adminAck)));
   panel.querySelectorAll("[data-admin-take]").forEach((button) => button.addEventListener("click", () => {
     const item = data.adminVouchers.find((entry) => entry.id === button.dataset.adminTake);
     if (item) fillDepositFormFromAdminPayload(adminVoucherPayload(item), item.id);
@@ -1996,62 +2098,130 @@ function openVoucherConversion(voucherId, adminVoucher = null) {
     event.preventDefault();
     const formEl = event.currentTarget;
     const values = formData(formEl);
-    const currency = values.currency === "ARS" ? "ARS" : "USD";
-    const fxRate = parseDecimal(values.fxRate);
-    if (currency === "ARS" && !(fxRate > 0)) { showToast("Indicá el tipo de cambio"); return; }
-    const toUsd = (value) => currency === "ARS" ? parseDecimal(value) / fxRate : parseDecimal(value);
-    const priced = voucher.lines.map((item, index) => ({ item: { ...item, unitPrice: parseDecimal(values[`price-${index}`]), vatRate: parseDecimal(values[`vat-${index}`]) }, included: Boolean(formEl.elements[`include-${index}`]?.checked) }));
-    const invoiced = priced.filter((row) => row.included).map((row) => row.item);
-    const remaining = voucher.lines.filter((_, index) => !priced[index].included);
-    if (!invoiced.length) { showToast("Tildá al menos un renglón que esté en la factura"); return; }
-    const round = (value) => Math.round(value * 100) / 100;
-    const { net, vat } = voucherLineTotals(invoiced);
-    const perceptionVat = parseDecimal(values.perceptionVat);
-    const perceptionIibb = parseDecimal(values.perceptionIibb);
-    const otherCharges = parseDecimal(values.otherCharges);
-    const remitoNumber = voucher.number;
-    const invoiceFields = { type: values.type, number: String(values.number).trim(), date: values.date, dueDate: values.dueDate || voucher.dueDate || "", currency, fxRate: fxRate > 0 ? fxRate : "", lines: invoiced, net, vat, perceptionVat, perceptionIibb, otherCharges, total: round(net + vat + perceptionVat + perceptionIibb + otherCharges), status: "Facturado", remitoNumber };
-    const partial = remaining.length > 0;
-    let invoice = voucher;
-    if (partial) {
-      // La factura es un comprobante nuevo; el remito se queda con los renglones que faltan facturar.
-      invoice = parseVoucherRecord({ ...voucher, id: uid("cmp"), ...invoiceFields, notes: `Factura parcial del remito ${remitoNumber}` });
-      delete invoice._syncStatus; delete invoice._syncId; delete invoice._syncAction; delete invoice._remoteUpdatedAt;
-      const rest = voucherLineTotals(remaining);
-      Object.assign(voucher, { lines: remaining, net: rest.net, vat: rest.vat, perceptionVat: 0, perceptionIibb: 0, otherCharges: 0, total: round(rest.net + rest.vat), status: "Facturado parcial", notes: [voucher.notes, `Facturado en ${invoice.number}: ${invoiced.map((item) => item.name).join(", ")}`].filter(Boolean).join(" · ") });
-      data.vouchers.push(invoice);
-    } else {
-      Object.assign(voucher, invoiceFields);
-    }
-    // Los ingresos al depósito de los renglones facturados pasan a tener el número y el precio de la factura.
-    const sameLine = (item, product) => item.productId === product.id || (!item.productId && normalizeName(item.name) === normalizeName(product.name));
-    data.products.forEach((product) => {
-      const line = invoiced.find((item) => sameLine(item, product)) || invoiced.find((item) => normalizeName(item.name) === normalizeName(product.name) && !remaining.some((rest) => sameLine(rest, product)));
-      if (!line) return;
-      const entries = receiptEntriesForProduct(product);
-      let touched = false;
-      entries.forEach((entry) => {
-        if (entry.voucherId !== voucher.id) return;
-        entry.number = invoice.number;
-        entry.voucherId = invoice.id;
-        entry.unitCost = toUsd(line.unitPrice);
-        touched = true;
-      });
-      if (!touched) return;
-      product.receiptNumbers = serializeReceiptEntries(entries);
-      queueSync("products", product, "update");
-      recalculateApplicationsForProduct(product);
+    const prices = new Map();
+    voucher.lines.forEach((_, index) => {
+      if (formEl.elements[`include-${index}`]?.checked) prices.set(index, { unitPrice: parseDecimal(values[`price-${index}`]), vatRate: parseDecimal(values[`vat-${index}`]) });
     });
-    if (partial) queueSyncVoucher(invoice);
-    queueSyncVoucher(voucher, "update");
-    if (adminVoucher) markAdminVoucherTaken(adminVoucher.id, invoice.id);
+    const result = applyRemitoInvoice(voucher, {
+      type: values.type, number: values.number, date: values.date, dueDate: values.dueDate, currency: values.currency, fxRate: values.fxRate,
+      perceptionVat: values.perceptionVat, perceptionIibb: values.perceptionIibb, otherCharges: values.otherCharges,
+      prices, invoiceId: adminVoucher?.fieldVoucherId || ""
+    });
+    if (result.error) { showToast(result.error); return; }
+    if (adminVoucher) markAdminVoucherTaken(adminVoucher.id, result.invoice.id);
     saveData();
     box.classList.add("hidden-panel");
     renderAll();
-    showToast(partial
-      ? `Factura ${invoice.number} cargada; el remito ${remitoNumber} sigue pendiente por ${remaining.map((item) => item.name).join(", ")}`
-      : `Remito ${remitoNumber} convertido en factura ${voucher.number}`);
+    showToast(result.message);
   });
+}
+
+// Pasa a factura los renglones elegidos de un remito (prices: índice del renglón → precio e IVA de la factura).
+// Si quedan renglones sin facturar, la factura es un comprobante nuevo (invoiceId, si viene de administración,
+// para que quede enlazado con su documento) y el remito sigue con el resto.
+function applyRemitoInvoice(voucher, invoiceData) {
+  const currency = invoiceData.currency === "ARS" ? "ARS" : "USD";
+  const fxRate = parseDecimal(invoiceData.fxRate);
+  if (currency === "ARS" && !(fxRate > 0)) return { error: "Indicá el tipo de cambio" };
+  const number = String(invoiceData.number || "").trim();
+  if (!number) return { error: "Falta el número de factura" };
+  const toUsd = (value) => currency === "ARS" ? parseDecimal(value) / fxRate : parseDecimal(value);
+  const invoiced = [];
+  const remaining = [];
+  voucher.lines.forEach((item, index) => {
+    const price = invoiceData.prices.get(index);
+    if (price) invoiced.push({ ...item, unitPrice: parseDecimal(price.unitPrice), vatRate: parseDecimal(price.vatRate) });
+    else remaining.push(item);
+  });
+  if (!invoiced.length) return { error: "Tildá al menos un renglón que esté en la factura" };
+  const round = (value) => Math.round(value * 100) / 100;
+  const { net, vat } = voucherLineTotals(invoiced);
+  const perceptionVat = parseDecimal(invoiceData.perceptionVat);
+  const perceptionIibb = parseDecimal(invoiceData.perceptionIibb);
+  const otherCharges = parseDecimal(invoiceData.otherCharges);
+  const remitoNumber = voucher.number;
+  const invoiceFields = { type: invoiceData.type || "Factura A", number, date: invoiceData.date || todayValue(), dueDate: invoiceData.dueDate || voucher.dueDate || "", currency, fxRate: fxRate > 0 ? fxRate : "", lines: invoiced, net, vat, perceptionVat, perceptionIibb, otherCharges, total: round(net + vat + perceptionVat + perceptionIibb + otherCharges), status: "Facturado", remitoNumber };
+  const partial = remaining.length > 0;
+  let invoice = voucher;
+  if (partial) {
+    // La factura es un comprobante nuevo; el remito se queda con los renglones que faltan facturar.
+    invoice = parseVoucherRecord({ ...voucher, id: invoiceData.invoiceId || uid("cmp"), ...invoiceFields, notes: `Factura parcial del remito ${remitoNumber}` });
+    delete invoice._syncStatus; delete invoice._syncId; delete invoice._syncAction; delete invoice._remoteUpdatedAt;
+    const rest = voucherLineTotals(remaining);
+    Object.assign(voucher, { lines: remaining, net: rest.net, vat: rest.vat, perceptionVat: 0, perceptionIibb: 0, otherCharges: 0, total: round(rest.net + rest.vat), status: "Facturado parcial", notes: [voucher.notes, `Facturado en ${invoice.number}: ${invoiced.map((item) => item.name).join(", ")}`].filter(Boolean).join(" · ") });
+    const existingIndex = data.vouchers.findIndex((item) => item.id === invoice.id);
+    if (existingIndex >= 0) data.vouchers[existingIndex] = invoice;
+    else data.vouchers.push(invoice);
+  } else {
+    Object.assign(voucher, invoiceFields);
+  }
+  // Los ingresos al depósito de los renglones facturados pasan a tener el número y el precio de la factura.
+  const sameLine = (item, product) => item.productId === product.id || (!item.productId && normalizeName(item.name) === normalizeName(product.name));
+  data.products.forEach((product) => {
+    const line = invoiced.find((item) => sameLine(item, product)) || invoiced.find((item) => normalizeName(item.name) === normalizeName(product.name) && !remaining.some((rest) => sameLine(rest, product)));
+    if (!line) return;
+    const entries = receiptEntriesForProduct(product);
+    let touched = false;
+    entries.forEach((entry) => {
+      if (entry.voucherId !== voucher.id) return;
+      entry.number = invoice.number;
+      entry.voucherId = invoice.id;
+      entry.unitCost = toUsd(line.unitPrice);
+      touched = true;
+    });
+    if (!touched) return;
+    product.receiptNumbers = serializeReceiptEntries(entries);
+    queueSync("products", product, "update");
+    recalculateApplicationsForProduct(product);
+  });
+  if (partial) queueSyncVoucher(invoice);
+  queueSyncVoucher(voucher, "update");
+  return {
+    invoice, partial, remaining,
+    message: partial
+      ? `Factura ${invoice.number} cargada; el remito ${remitoNumber} sigue pendiente por ${remaining.map((item) => item.name).join(", ")}`
+      : `Remito ${remitoNumber} convertido en factura ${voucher.number}`
+  };
+}
+
+// Facturas que administración ya cargó y vinculó con un remito de acá (cada renglón trae remitoVoucherId y
+// remitoIndex): se aplican solas al bajar la planilla y quedan como aviso en el Depósito hasta tocar «Entendido».
+function autoApplyAdminInvoices() {
+  const applied = [];
+  (data.adminVouchers || []).filter(adminVoucherPending).forEach((item) => {
+    const linked = (item.lines || []).filter((line) => line.remitoVoucherId && Number.isInteger(Number(line.remitoIndex)));
+    if (!linked.length) return;
+    const remito = (data.vouchers || []).find((voucher) => voucher.id === linked[0].remitoVoucherId);
+    if (!remito || remito.type !== "Remito") return;
+    const prices = new Map();
+    linked.forEach((line) => {
+      const index = Number(line.remitoIndex);
+      if (line.remitoVoucherId === remito.id && remito.lines[index]) prices.set(index, { unitPrice: line.unitCost ?? line.unitPrice, vatRate: line.vatRate });
+    });
+    const result = applyRemitoInvoice(remito, {
+      type: item.voucherType, number: item.number, date: item.date, dueDate: item.dueDate, currency: item.currency, fxRate: item.fxRate,
+      perceptionVat: item.perceptionVat, perceptionIibb: item.perceptionIibb, otherCharges: item.otherCharges,
+      prices, invoiceId: item.fieldVoucherId || ""
+    });
+    if (result.error) return;
+    Object.assign(item, { status: "Aplicado", fieldVoucherId: result.invoice.id, takenAt: new Date().toISOString() });
+    queueSyncVoucher(item, "update", "adminVouchers");
+    applied.push(result.message);
+  });
+  if (applied.length) {
+    saveData();
+    window.setTimeout(() => showToast(`Factura de administración aplicada: ${applied.join(" · ")}`, 9000), 1200);
+  }
+  return applied.length;
+}
+
+function acknowledgeAdminVoucher(adminVoucherId) {
+  const item = (data.adminVouchers || []).find((entry) => entry.id === adminVoucherId);
+  if (!item) return;
+  item.status = "Ingresado";
+  queueSyncVoucher(item, "update", "adminVouchers");
+  saveData();
+  renderAll();
 }
 
 function displayLotName(lot) {
@@ -2544,7 +2714,7 @@ function getOrCreateManualProduct(name, unit = "", lotId = "") {
     unit: cleanUnit || "unidad",
     quantity: 0,
     unitCost: 0,
-    warehouse: lot?.farm || "",
+    warehouse: DEFAULT_WAREHOUSE,
     status: "Pendiente de compra"
   };
   data.products.push(product);
@@ -5481,7 +5651,7 @@ function fillDepositFormFromAdminPayload(payload, adminVoucherId = "") {
   syncDepositLineButtons();
   updateVoucherTotals();
   // El depósito no se pregunta: si los productos reconocidos están en un mismo depósito, se usa ese.
-  if (matchedWarehouses.size === 1 && form.elements.warehouse) form.elements.warehouse.value = [...matchedWarehouses][0];
+  if (form.elements.warehouse) form.elements.warehouse.value = DEFAULT_WAREHOUSE;
   let note = document.querySelector("#adminImportNote");
   if (!note) {
     note = document.createElement("p");
@@ -8032,6 +8202,7 @@ function renderAll() {
   ensureVouchersPanel();
   renderVouchers();
   renderAdminVouchers();
+  renderUnifyWarehousesButton();
   renderCosts();
   renderMap();
   renderRotation();
